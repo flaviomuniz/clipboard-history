@@ -1223,38 +1223,6 @@ struct IgnoredAppRow: View {
     }
 }
 
-/// Name and icon of the app an item was copied from. Each bundle ID is looked up once per
-/// launch, misses included, so rows don't hit LaunchServices on every redraw.
-@MainActor
-enum SourceApp {
-    struct Info {
-        let name: String
-        let icon: NSImage
-    }
-
-    private static var infoByBundleID: [String: Info?] = [:]
-
-    static func info(forBundleID bundleID: String) -> Info? {
-        if let cachedInfo = infoByBundleID[bundleID] { return cachedInfo }
-        var resolvedInfo: Info?
-        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-            resolvedInfo = Info(
-                name: displayName(ofAppAt: appURL),
-                icon: NSWorkspace.shared.icon(forFile: appURL.path)
-            )
-        }
-        // updateValue stores a miss as a value; a subscript assignment of a nil literal would remove the key.
-        infoByBundleID.updateValue(resolvedInfo, forKey: bundleID)
-        return resolvedInfo
-    }
-
-    /// Localized name without ".app", which displayName(atPath:) keeps when Finder shows all extensions.
-    private static func displayName(ofAppAt appURL: URL) -> String {
-        let displayName = FileManager.default.displayName(atPath: appURL.path)
-        return displayName.hasSuffix(".app") ? String(displayName.dropLast(4)) : displayName
-    }
-}
-
 /// Captures the NSWindow hosting a SwiftUI view so an NSOpenPanel can be attached to it as a sheet.
 struct SettingsWindowReader: NSViewRepresentable {
     let onWindowAvailable: (NSWindow?) -> Void
@@ -1301,6 +1269,39 @@ enum HistoryKeyCommand {
 /// whether ⌘⌫ belongs to the list or to the search field.
 final class HistoryNavigationState: ObservableObject {
     @Published var isListFocused = false
+}
+
+// MARK: - Source App
+/// Name and icon of the app an item was copied from. Each bundle ID is looked up once per
+/// launch, misses included, so rows don't hit LaunchServices on every redraw.
+@MainActor
+enum SourceApp {
+    struct Info {
+        let name: String
+        let icon: NSImage
+    }
+
+    private static var infoByBundleID: [String: Info?] = [:]
+
+    static func info(forBundleID bundleID: String) -> Info? {
+        if let cachedInfo = infoByBundleID[bundleID] { return cachedInfo }
+        var resolvedInfo: Info?
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            resolvedInfo = Info(
+                name: displayName(ofAppAt: appURL),
+                icon: NSWorkspace.shared.icon(forFile: appURL.path)
+            )
+        }
+        // updateValue stores a miss as a value; a subscript assignment of a nil literal would remove the key.
+        infoByBundleID.updateValue(resolvedInfo, forKey: bundleID)
+        return resolvedInfo
+    }
+
+    /// Localized name without ".app", which displayName(atPath:) keeps when Finder shows all extensions.
+    private static func displayName(ofAppAt appURL: URL) -> String {
+        let displayName = FileManager.default.displayName(atPath: appURL.path)
+        return displayName.hasSuffix(".app") ? String(displayName.dropLast(4)) : displayName
+    }
 }
 
 // MARK: - History View
@@ -1534,16 +1535,17 @@ struct HistoryView: View {
     @MainActor
     @ViewBuilder
     private func sourceAppIcon(for item: ClipboardItem) -> some View {
-        if let sourceBundleID = item.sourceBundleID,
-           let sourceApp = SourceApp.info(forBundleID: sourceBundleID) {
+        let sourceBundleID = item.sourceBundleID.flatMap { $0.isEmpty ? nil : $0 }
+        if let knownBundleID = sourceBundleID,
+           let sourceApp = SourceApp.info(forBundleID: knownBundleID) {
             Image(nsImage: sourceApp.icon)
                 .resizable()
                 .frame(width: 14, height: 14)
                 .help(sourceApp.name)
                 .accessibilityLabel("Copied from \(sourceApp.name)")
         } else {
-            let placeholderTooltip: String = item.sourceBundleID ?? "Unknown app"
-            let placeholderAccessibilityLabel: String = item.sourceBundleID == nil
+            let placeholderTooltip: String = sourceBundleID ?? "Unknown app"
+            let placeholderAccessibilityLabel: String = sourceBundleID == nil
                 ? "Copied from an unknown app"
                 : "Copied from an app that isn't installed"
             Image(systemName: "app.dashed")
