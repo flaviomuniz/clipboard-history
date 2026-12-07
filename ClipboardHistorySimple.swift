@@ -1475,12 +1475,14 @@ struct HistoryView: View {
         proxy.scrollTo(listTopScrollID, anchor: .top)
     }
 
+    @MainActor
     @ViewBuilder
     private func historyRow(for item: ClipboardItem, at index: Int) -> some View {
         let isHighlighted = item.id == highlightedItemID
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
-                HStack {
+                HStack(spacing: 4) {
+                    sourceAppIcon(for: item)
                     Text(item.timeAgo)
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -1526,6 +1528,31 @@ struct HistoryView: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(isHighlighted ? .isSelected : [])
+    }
+
+    /// Icon of the app the item was copied from, or a dashed placeholder when it's unknown or not installed.
+    @MainActor
+    @ViewBuilder
+    private func sourceAppIcon(for item: ClipboardItem) -> some View {
+        if let sourceBundleID = item.sourceBundleID,
+           let sourceApp = SourceApp.info(forBundleID: sourceBundleID) {
+            Image(nsImage: sourceApp.icon)
+                .resizable()
+                .frame(width: 14, height: 14)
+                .help(sourceApp.name)
+                .accessibilityLabel("Copied from \(sourceApp.name)")
+        } else {
+            let placeholderTooltip: String = item.sourceBundleID ?? "Unknown app"
+            let placeholderAccessibilityLabel: String = item.sourceBundleID == nil
+                ? "Copied from an unknown app"
+                : "Copied from an app that isn't installed"
+            Image(systemName: "app.dashed")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .frame(width: 14, height: 14)
+                .help(placeholderTooltip)
+                .accessibilityLabel(placeholderAccessibilityLabel)
+        }
     }
 }
 
