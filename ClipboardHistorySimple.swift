@@ -1223,6 +1223,38 @@ struct IgnoredAppRow: View {
     }
 }
 
+/// Name and icon of the app an item was copied from. Each bundle ID is looked up once per
+/// launch, misses included, so rows don't hit LaunchServices on every redraw.
+@MainActor
+enum SourceApp {
+    struct Info {
+        let name: String
+        let icon: NSImage
+    }
+
+    private static var infoByBundleID: [String: Info?] = [:]
+
+    static func info(forBundleID bundleID: String) -> Info? {
+        if let cachedInfo = infoByBundleID[bundleID] { return cachedInfo }
+        var resolvedInfo: Info?
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            resolvedInfo = Info(
+                name: displayName(ofAppAt: appURL),
+                icon: NSWorkspace.shared.icon(forFile: appURL.path)
+            )
+        }
+        // updateValue stores a miss as a value; a subscript assignment of a nil literal would remove the key.
+        infoByBundleID.updateValue(resolvedInfo, forKey: bundleID)
+        return resolvedInfo
+    }
+
+    /// Localized name without ".app", which displayName(atPath:) keeps when Finder shows all extensions.
+    private static func displayName(ofAppAt appURL: URL) -> String {
+        let displayName = FileManager.default.displayName(atPath: appURL.path)
+        return displayName.hasSuffix(".app") ? String(displayName.dropLast(4)) : displayName
+    }
+}
+
 /// Captures the NSWindow hosting a SwiftUI view so an NSOpenPanel can be attached to it as a sheet.
 struct SettingsWindowReader: NSViewRepresentable {
     let onWindowAvailable: (NSWindow?) -> Void
