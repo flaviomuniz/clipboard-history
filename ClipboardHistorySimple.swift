@@ -1266,7 +1266,7 @@ enum HistoryKeyCommand {
 }
 
 /// Shared by AppDelegate's key monitor and HistoryView. The monitor needs to know
-/// whether ⌘⌫ belongs to the list or to the search field.
+/// whether ⌘⌫ and ⌘⌦ belong to the list or to the search field.
 final class HistoryNavigationState: ObservableObject {
     @Published var isListFocused = false
 }
@@ -1426,8 +1426,11 @@ struct HistoryView: View {
             showingAbout = false
         }
         .onChange(of: manager.items.map(\.id)) { _ in
-            // Drop the highlight if its item left the visible list; never add one here.
-            if highlightedItemID != nil && highlightedIndex == nil { setHighlight(nil) }
+            // Drop the highlight, and list focus with it, if its item left the visible list; never add one here.
+            if highlightedItemID != nil && highlightedIndex == nil {
+                setHighlight(nil)
+                navigationState.isListFocused = false
+            }
         }
         .onChange(of: showingSettings) { _ in navigationState.isListFocused = false }
         .onChange(of: showingAbout) { _ in navigationState.isListFocused = false }
@@ -1467,7 +1470,13 @@ struct HistoryView: View {
         guard let index = highlightedIndex else { return }
         manager.deleteItem(filteredItems[index])
         let remainingItems = filteredItems
-        setHighlight(remainingItems.isEmpty ? nil : remainingItems[min(index, remainingItems.count - 1)].id)
+        if remainingItems.isEmpty {
+            // Nothing left to highlight, so ⌘⌫ goes back to the search field.
+            setHighlight(nil)
+            navigationState.isListFocused = false
+        } else {
+            setHighlight(remainingItems[min(index, remainingItems.count - 1)].id)
+        }
     }
 
     private func clearHighlight(proxy: ScrollViewProxy) {
@@ -1697,6 +1706,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let navigationState = HistoryNavigationState()
     private var outsideClickMonitor: Any?
     private var historyKeyMonitor: Any?
+    /// The ⌘⌫/⌘⌦ key whose press deleted a row, so its repeats are swallowed even after list focus is gone.
+    private var keyCodeWithSwallowedRepeats: UInt16?
     /// True between popoverWillClose and popoverDidClose. A click on the menu bar icon starts the
     /// `.transient` close on mouse-down, and the button action only runs on mouse-up, mid-animation.
     private var isPopoverClosing = false
@@ -1866,17 +1877,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             NSEvent.removeMonitor(monitor)
             historyKeyMonitor = nil
         }
+        keyCodeWithSwallowedRepeats = nil
     }
 
     /// Returns nil for a key it handled, the event otherwise.
     private func handleHistoryEvent(_ event: NSEvent) -> NSEvent? {
+        // A fresh press of the key whose repeats were being swallowed starts over.
+        if event.type == .keyDown, !event.isARepeat, event.keyCode == keyCodeWithSwallowedRepeats {
+            keyCodeWithSwallowedRepeats = nil
+        }
+
         guard popover?.isShown == true,
               let popoverWindow = popover?.contentViewController?.view.window,
               event.window === popoverWindow,
               popoverWindow.attachedSheet == nil else { return event }
 
         if event.type == .leftMouseDown {
-            // Any click (e.g. back into the search field) hands ⌘⌫ back to the field.
+            // Any click (e.g. back into the search field) hands ⌘⌫ and ⌘⌦ back to the field.
             navigationState.isListFocused = false
             return event
         }
@@ -1899,11 +1916,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if event.isARepeat { return nil }
             closePopover()
             return nil
-        case kVK_Delete where modifiers == .command:
-            // Only while the list has focus; otherwise it's "delete to start of line" in the field.
+        case kVK_Delete where modifiers == .command, kVK_ForwardDelete where modifiers == .command:
+            // A held key repeats what its first event did: one row deleted, the rest swallowed.
+            if event.isARepeat { return event.keyCode == keyCodeWithSwallowedRepeats ? nil : event }
+            // Only while the list has focus; otherwise ⌘⌫ is "delete to start of line" in the field and ⌘⌦ does nothing.
             guard navigationState.isListFocused else { return event }
-            // A held ⌘⌫ deletes one item and never reaches the field.
-            if event.isARepeat { return nil }
+            keyCodeWithSwallowedRepeats = event.keyCode
             command = .deleteHighlighted
         default:
             guard modifiers == .command,
