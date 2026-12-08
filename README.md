@@ -8,6 +8,7 @@ An open-source, lightweight clipboard history manager for macOS (Apple Silicon a
 
 - **Clipboard History** - Keeps a history of everything you copy (up to 200 items)
 - **Search** - Quickly find items in history
+- **Source App** - Each item shows the icon of the app it was copied from. Hover over it to see the app's name. Items from an unknown or uninstalled app get a dashed placeholder
 - **Persistent Storage** - History is saved to disk and survives app restarts
 - **Auto-Paste (opt-in)** - Paste the picked item straight into the app you were using. Needs Accessibility access
 - **Launch at Login** - Option to start automatically when you log in
@@ -73,7 +74,7 @@ With Paste after copying on in Settings, Return and Cmd+1 to Cmd+9 also paste th
 
 ClipboardHistory monitors your system clipboard every 0.5 seconds. When it detects a new text copy, it saves it to a local JSON file at `~/Library/Application Support/ClipboardHistory/history.json`. The history persists across app restarts and system reboots. Copies over the size limit (100 KB by default, changeable in Settings) are skipped entirely, so every item in the history pastes back exactly as it was copied.
 
-Copies marked as passwords by password managers are never saved, and copies from ignored apps are skipped. When an app doesn't say where a copy came from, the source is guessed from the frontmost app, so source-app detection is best-effort. The password marker is the main protection.
+Copies marked as passwords by password managers are never saved, and copies from ignored apps are skipped. When an app doesn't say where a copy came from, the source is guessed from the frontmost app, so source-app detection is best-effort. For those copies the icon is a guess too, so a copy made in the background, or right before you switch apps, can show the wrong app. The password marker is the main protection.
 
 ## Project Structure
 

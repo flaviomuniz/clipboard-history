@@ -1271,6 +1271,39 @@ final class HistoryNavigationState: ObservableObject {
     @Published var isListFocused = false
 }
 
+// MARK: - Source App
+/// Name and icon of the app an item was copied from. Each bundle ID is looked up once per
+/// launch, misses included, so rows don't hit LaunchServices on every redraw.
+@MainActor
+enum SourceApp {
+    struct Info {
+        let name: String
+        let icon: NSImage
+    }
+
+    private static var infoByBundleID: [String: Info?] = [:]
+
+    static func info(forBundleID bundleID: String) -> Info? {
+        if let cachedInfo = infoByBundleID[bundleID] { return cachedInfo }
+        var resolvedInfo: Info?
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            resolvedInfo = Info(
+                name: displayName(ofAppAt: appURL),
+                icon: NSWorkspace.shared.icon(forFile: appURL.path)
+            )
+        }
+        // updateValue stores a miss as a value; a subscript assignment of a nil literal would remove the key.
+        infoByBundleID.updateValue(resolvedInfo, forKey: bundleID)
+        return resolvedInfo
+    }
+
+    /// Localized name without ".app", which displayName(atPath:) keeps when Finder shows all extensions.
+    private static func displayName(ofAppAt appURL: URL) -> String {
+        let displayName = FileManager.default.displayName(atPath: appURL.path)
+        return displayName.hasSuffix(".app") ? String(displayName.dropLast(4)) : displayName
+    }
+}
+
 // MARK: - History View
 struct HistoryView: View {
     @ObservedObject var manager: ClipboardManager
@@ -1443,12 +1476,14 @@ struct HistoryView: View {
         proxy.scrollTo(listTopScrollID, anchor: .top)
     }
 
+    @MainActor
     @ViewBuilder
     private func historyRow(for item: ClipboardItem, at index: Int) -> some View {
         let isHighlighted = item.id == highlightedItemID
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
-                HStack {
+                HStack(spacing: 4) {
+                    sourceAppIcon(for: item)
                     Text(item.timeAgo)
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -1494,6 +1529,32 @@ struct HistoryView: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(isHighlighted ? .isSelected : [])
+    }
+
+    /// Icon of the app the item was copied from, or a dashed placeholder when it's unknown or not installed.
+    @MainActor
+    @ViewBuilder
+    private func sourceAppIcon(for item: ClipboardItem) -> some View {
+        let sourceBundleID = item.sourceBundleID.flatMap { $0.isEmpty ? nil : $0 }
+        if let knownBundleID = sourceBundleID,
+           let sourceApp = SourceApp.info(forBundleID: knownBundleID) {
+            Image(nsImage: sourceApp.icon)
+                .resizable()
+                .frame(width: 14, height: 14)
+                .help(sourceApp.name)
+                .accessibilityLabel("Copied from \(sourceApp.name)")
+        } else {
+            let placeholderTooltip: String = sourceBundleID ?? "Unknown app"
+            let placeholderAccessibilityLabel: String = sourceBundleID == nil
+                ? "Copied from an unknown app"
+                : "Copied from an app that isn't installed"
+            Image(systemName: "app.dashed")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .frame(width: 14, height: 14)
+                .help(placeholderTooltip)
+                .accessibilityLabel(placeholderAccessibilityLabel)
+        }
     }
 }
 
