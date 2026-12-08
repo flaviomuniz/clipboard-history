@@ -1426,8 +1426,11 @@ struct HistoryView: View {
             showingAbout = false
         }
         .onChange(of: manager.items.map(\.id)) { _ in
-            // Drop the highlight if its item left the visible list; never add one here.
-            if highlightedItemID != nil && highlightedIndex == nil { setHighlight(nil) }
+            // Drop the highlight, and list focus with it, if its item left the visible list; never add one here.
+            if highlightedItemID != nil && highlightedIndex == nil {
+                setHighlight(nil)
+                navigationState.isListFocused = false
+            }
         }
         .onChange(of: showingSettings) { _ in navigationState.isListFocused = false }
         .onChange(of: showingAbout) { _ in navigationState.isListFocused = false }
@@ -1467,7 +1470,13 @@ struct HistoryView: View {
         guard let index = highlightedIndex else { return }
         manager.deleteItem(filteredItems[index])
         let remainingItems = filteredItems
-        setHighlight(remainingItems.isEmpty ? nil : remainingItems[min(index, remainingItems.count - 1)].id)
+        if remainingItems.isEmpty {
+            // Nothing left to highlight, so ⌘⌫ goes back to the search field.
+            setHighlight(nil)
+            navigationState.isListFocused = false
+        } else {
+            setHighlight(remainingItems[min(index, remainingItems.count - 1)].id)
+        }
     }
 
     private func clearHighlight(proxy: ScrollViewProxy) {
