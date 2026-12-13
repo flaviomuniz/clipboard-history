@@ -1705,6 +1705,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let manager = ClipboardManager()
     let navigationState = HistoryNavigationState()
     private var outsideClickMonitor: Any?
+    private var appDeactivationObserver: NSObjectProtocol?
     private var historyKeyMonitor: Any?
     /// The ⌘⌫/⌘⌦ key whose press deleted a row, so its repeats are swallowed even after list focus is gone.
     private var keyCodeWithSwallowedRepeats: UInt16?
@@ -1855,6 +1856,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Switching apps without a click (⌘Tab, Mission Control, the Dock via keyboard) leaves a
+    /// `.transient` popover open behind the new app, so close it when this app stops being active.
+    private func startAppDeactivationObserver() {
+        guard appDeactivationObserver == nil else { return }
+        appDeactivationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.popover?.isShown == true else { return }
+            // Keep it open while the "choose app" panel is up inside Settings.
+            if self.popover?.contentViewController?.view.window?.attachedSheet?.attachedSheet != nil {
+                return
+            }
+            self.closePopover()
+        }
+    }
+
+    private func stopAppDeactivationObserver() {
+        if let observer = appDeactivationObserver {
+            NotificationCenter.default.removeObserver(observer)
+            appDeactivationObserver = nil
+        }
+    }
+
     private func stopOutsideClickMonitor() {
         if let monitor = outsideClickMonitor {
             NSEvent.removeMonitor(monitor)
@@ -1939,6 +1965,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 extension AppDelegate: NSPopoverDelegate {
     func popoverWillShow(_ notification: Notification) {
         isPopoverClosing = false
+        startAppDeactivationObserver()
     }
 
     func popoverDidShow(_ notification: Notification) {
@@ -1953,6 +1980,7 @@ extension AppDelegate: NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         isPopoverClosing = false
         stopOutsideClickMonitor()
+        stopAppDeactivationObserver()
         stopHistoryKeyMonitor()
     }
 }
