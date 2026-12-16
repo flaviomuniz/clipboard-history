@@ -207,6 +207,10 @@ enum ImageSizeLimit {
         return byteCount > limit
     }
 
+    static func label(for bytes: Int?) -> String {
+        ItemSizeLimit.label(for: bytes)
+    }
+
     /// The byte stop closest to `bytes`; ties go to the smaller stop.
     static func nearestStop(to bytes: Int) -> Int {
         let byteStops = stops.compactMap { $0 }
@@ -741,7 +745,7 @@ class ClipboardManager: ObservableObject {
     @Published var isAutoPasteEnabled: Bool {
         didSet { UserDefaults.standard.set(isAutoPasteEnabled, forKey: AutoPaste.enabledDefaultsKey) }
     }
-    /// Images over this many bytes of stored PNG are not saved; `nil` means no limit. No Settings control yet.
+    /// Images over this many bytes of stored PNG are not saved; `nil` means no limit.
     @Published var maximumImageSizeInBytes: Int? {
         didSet {
             UserDefaults.standard.set(maximumImageSizeInBytes ?? ImageSizeLimit.noLimitStoredValue, forKey: ImageSizeLimit.defaultsKey)
@@ -1037,7 +1041,7 @@ class ClipboardManager: ObservableObject {
         PersistenceManager.save(items)
     }
 
-    /// Saved items larger than the current Max Item Size.
+    /// Saved text items larger than the current Max Text Size.
     var itemsOverSizeLimitCount: Int {
         items.filter { ItemSizeLimit.exceeds($0.content, limit: maximumItemSizeInBytes) }.count
     }
@@ -1046,6 +1050,23 @@ class ClipboardManager: ObservableObject {
         let countBefore = items.count
         items.removeAll { ItemSizeLimit.exceeds($0.content, limit: maximumItemSizeInBytes) }
         if items.count != countBefore { PersistenceManager.save(items) }
+    }
+
+    /// Saved images whose stored PNG is larger than the current Max Image Size. Text items never count.
+    var itemsOverImageSizeLimitCount: Int {
+        items.filter(isOverImageSizeLimit).count
+    }
+
+    /// Removes those images and saves; the save's sweep deletes their files.
+    func deleteItemsOverImageSizeLimit() {
+        let countBefore = items.count
+        items.removeAll(where: isOverImageSizeLimit)
+        if items.count != countBefore { PersistenceManager.save(items) }
+    }
+
+    private func isOverImageSizeLimit(_ item: ClipboardItem) -> Bool {
+        guard item.isImage, let imageByteCount = item.imageByteCount else { return false }
+        return ImageSizeLimit.exceeds(byteCount: imageByteCount, limit: maximumImageSizeInBytes)
     }
 }
 
@@ -1379,6 +1400,8 @@ struct SettingsView: View {
     @State private var showPurgeConfirmation = false
     @State private var showSizeTrimConfirmation = false
     @State private var previousMaximumItemSizeInBytes: Int?
+    @State private var showImageSizeTrimConfirmation = false
+    @State private var previousMaximumImageSizeInBytes: Int?
     @State private var settingsWindow: NSWindow?
     @State private var isRecordingShortcut = false
     @ObservedObject private var hotkeyManager = HotkeyManager.shared
@@ -1411,8 +1434,29 @@ struct SettingsView: View {
     }
 
     private var maximumItemSizeCaption: String {
-        guard let maximumItemSizeInBytes = manager.maximumItemSizeInBytes else { return "Size limit is off" }
-        return "Copies over \(ItemSizeLimit.label(for: maximumItemSizeInBytes)) aren't saved"
+        guard let maximumItemSizeInBytes = manager.maximumItemSizeInBytes else { return "Text size limit is off" }
+        return "Text copies over \(ItemSizeLimit.label(for: maximumItemSizeInBytes)) aren't saved"
+    }
+
+    /// Binds the image size slider to an index into `ImageSizeLimit.stops`.
+    private var maximumImageSizeStopIndex: Binding<Double> {
+        Binding(
+            get: {
+                let stopIndex = ImageSizeLimit.stops.firstIndex(of: manager.maximumImageSizeInBytes)
+                    ?? ImageSizeLimit.stops.firstIndex(of: ImageSizeLimit.defaultBytes)
+                    ?? 0
+                return Double(stopIndex)
+            },
+            set: { newStopIndex in
+                let clampedStopIndex = min(max(Int(newStopIndex.rounded()), 0), ImageSizeLimit.stops.count - 1)
+                manager.maximumImageSizeInBytes = ImageSizeLimit.stops[clampedStopIndex]
+            }
+        )
+    }
+
+    private var maximumImageSizeCaption: String {
+        guard let maximumImageSizeInBytes = manager.maximumImageSizeInBytes else { return "Image size limit is off" }
+        return "Images over \(ImageSizeLimit.label(for: maximumImageSizeInBytes)) aren't saved"
     }
 
     var body: some View {
@@ -1632,7 +1676,7 @@ struct SettingsView: View {
                         Image(systemName: "doc.text")
                             .foregroundColor(.blue)
                             .frame(width: 20)
-                        Text("Max Item Size")
+                        Text("Max Text Size")
                         Spacer()
                         Text(ItemSizeLimit.label(for: manager.maximumItemSizeInBytes))
                             .foregroundColor(.secondary)
@@ -1644,7 +1688,7 @@ struct SettingsView: View {
                         in: 0...Double(ItemSizeLimit.stops.count - 1),
                         step: 1
                     ) {
-                        Text("Max Item Size")
+                        Text("Max Text Size")
                     } minimumValueLabel: {
                         Text(ItemSizeLimit.label(for: ItemSizeLimit.stops[0]))
                             .font(.caption)
@@ -1681,6 +1725,65 @@ struct SettingsView: View {
                             Button("Delete") {
                                 manager.deleteItemsOverSizeLimit()
                                 showSizeTrimConfirmation = false
+                            }
+                            .foregroundColor(.red)
+                        }
+                    }
+
+                    HStack {
+                        Image(systemName: "photo")
+                            .foregroundColor(.blue)
+                            .frame(width: 20)
+                        Text("Max Image Size")
+                        Spacer()
+                        Text(ImageSizeLimit.label(for: manager.maximumImageSizeInBytes))
+                            .foregroundColor(.secondary)
+                            .monospacedDigit()
+                    }
+
+                    Slider(
+                        value: maximumImageSizeStopIndex,
+                        in: 0...Double(ImageSizeLimit.stops.count - 1),
+                        step: 1
+                    ) {
+                        Text("Max Image Size")
+                    } minimumValueLabel: {
+                        Text(ImageSizeLimit.label(for: ImageSizeLimit.stops[0]))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } maximumValueLabel: {
+                        Text(ImageSizeLimit.label(for: ImageSizeLimit.stops[ImageSizeLimit.stops.count - 1]))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .labelsHidden()
+                    .padding(.leading, 28)
+
+                    HStack {
+                        Image(systemName: "info.circle")
+                            .foregroundColor(.secondary)
+                            .frame(width: 20)
+                        Text(maximumImageSizeCaption)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+
+                    if showImageSizeTrimConfirmation && manager.itemsOverImageSizeLimitCount > 0 {
+                        HStack {
+                            Image(systemName: "trash")
+                                .foregroundColor(.red)
+                                .frame(width: 20)
+                            Text("Delete \(manager.itemsOverImageSizeLimitCount) saved \(manager.itemsOverImageSizeLimitCount == 1 ? "image" : "images") over \(ImageSizeLimit.label(for: manager.maximumImageSizeInBytes))?")
+                                .foregroundColor(.red)
+                                .font(.caption)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            Button("Keep") {
+                                showImageSizeTrimConfirmation = false
+                            }
+                            Button("Delete") {
+                                manager.deleteItemsOverImageSizeLimit()
+                                showImageSizeTrimConfirmation = false
                             }
                             .foregroundColor(.red)
                         }
@@ -1736,10 +1839,15 @@ struct SettingsView: View {
             refreshLaunchAtLoginState()
             refreshAutoPastePermission()
             previousMaximumItemSizeInBytes = manager.maximumItemSizeInBytes
+            previousMaximumImageSizeInBytes = manager.maximumImageSizeInBytes
         }
         .onChange(of: manager.maximumItemSizeInBytes) { newLimit in
             showSizeTrimConfirmation = Self.isStricter(newLimit, than: previousMaximumItemSizeInBytes)
             previousMaximumItemSizeInBytes = newLimit
+        }
+        .onChange(of: manager.maximumImageSizeInBytes) { newLimit in
+            showImageSizeTrimConfirmation = Self.isStricter(newLimit, than: previousMaximumImageSizeInBytes)
+            previousMaximumImageSizeInBytes = newLimit
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshLaunchAtLoginState()
