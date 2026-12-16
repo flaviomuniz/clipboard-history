@@ -362,8 +362,9 @@ enum ImageCapture {
 final class ImageThumbnails: ObservableObject {
     static let shared = ImageThumbnails()
 
-    /// Whether an item id is still in the history. `ClipboardManager` installs the real check.
-    var isItemPresent: @MainActor (UUID) -> Bool = { _ in true }
+    /// Whether an item id is still in the history. `ClipboardManager` installs the real check; until then nothing is cached,
+    /// so a stale seed or load can't slip in before the check exists.
+    var isItemPresent: @MainActor (UUID) -> Bool = { _ in false }
 
     private let thumbnailsByItemID = NSCache<NSUUID, NSImage>()
     private var itemIDsBeingLoaded = Set<UUID>()
@@ -376,6 +377,7 @@ final class ImageThumbnails: ObservableObject {
     func seed(_ thumbnailPNGData: Data, for itemID: UUID) {
         guard isItemPresent(itemID), let thumbnail = NSImage(data: thumbnailPNGData) else { return }
         thumbnailsByItemID.setObject(thumbnail, forKey: itemID as NSUUID)
+        objectWillChange.send()
     }
 
     /// The cached thumbnail, or `nil` after starting (at most one) background load; `objectWillChange` fires when it lands.
@@ -780,6 +782,8 @@ class ClipboardManager: ObservableObject {
         self.items = PersistenceManager.load()
         Task { @MainActor [weak self] in
             ImageThumbnails.shared.isItemPresent = { itemID in self?.items.contains { $0.id == itemID } ?? false }
+            // Rows that rendered before the check existed had their loads turned away; redraw so they load again.
+            ImageThumbnails.shared.objectWillChange.send()
         }
     }
 
