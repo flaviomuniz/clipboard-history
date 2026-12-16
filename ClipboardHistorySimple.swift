@@ -363,15 +363,18 @@ final class ImageThumbnails: ObservableObject {
     static let shared = ImageThumbnails()
 
     /// Whether an item id is still in the history. `ClipboardManager` installs the real check.
-    var isItemPresent: (UUID) -> Bool = { _ in true }
+    var isItemPresent: @MainActor (UUID) -> Bool = { _ in true }
 
     private let thumbnailsByItemID = NSCache<NSUUID, NSImage>()
     private var itemIDsBeingLoaded = Set<UUID>()
 
     init() {}
 
+    /// Runs from a `Task { @MainActor in }`, so it can land after the item was already removed. It checks the history like a load
+    /// does, so a removed item is never cached back in. If a row renders first and starts a file load, both paths cache the same
+    /// thumbnail, so the order they land in doesn't matter.
     func seed(_ thumbnailPNGData: Data, for itemID: UUID) {
-        guard let thumbnail = NSImage(data: thumbnailPNGData) else { return }
+        guard isItemPresent(itemID), let thumbnail = NSImage(data: thumbnailPNGData) else { return }
         thumbnailsByItemID.setObject(thumbnail, forKey: itemID as NSUUID)
     }
 
@@ -522,15 +525,15 @@ struct PersistenceManager {
     private static let thumbnailReadQueue = DispatchQueue(label: "com.clipboardhistory.app.thumbnail-reads", qos: .userInitiated)
 
     /// Reads off the main thread; `completion` runs on the main actor. Thumbnail publishing is async by design, so the hop back
-    /// is a plain main-queue dispatch.
+    /// is a `Task` (`Task` and `@MainActor` closures need only macOS 10.15, and `MainActor.assumeIsolated` needs Swift 5.10 for macOS 13).
     static func readImageDataAsync(named fileName: String, completion: @escaping @MainActor (SavedImageReadResult) -> Void) {
         guard isPlainFileName(fileName) else {
-            DispatchQueue.main.async { MainActor.assumeIsolated { completion(.missing) } }
+            Task { @MainActor in completion(.missing) }
             return
         }
         thumbnailReadQueue.async {
             let readResult = readImageFile(named: fileName)
-            DispatchQueue.main.async { MainActor.assumeIsolated { completion(readResult) } }
+            Task { @MainActor in completion(readResult) }
         }
     }
 
@@ -707,13 +710,13 @@ enum AutoPaste {
 }
 
 // MARK: - Clipboard Manager
-@MainActor
 class ClipboardManager: ObservableObject {
     @Published var items: [ClipboardItem] = [] {
         // Every removal (delete, Clear All, dedup, trim, purges) goes through here. Promotion keeps the id, so it evicts nothing.
         didSet {
             let removedItemIDs = Set(oldValue.map(\.id)).subtracting(items.map(\.id))
-            if !removedItemIDs.isEmpty { ImageThumbnails.shared.evict(removedItemIDs) }
+            // Async on purpose: if the eviction lands after a reload started, the load only publishes while the item is still present.
+            if !removedItemIDs.isEmpty { Task { @MainActor in ImageThumbnails.shared.evict(removedItemIDs) } }
         }
     }
     @Published var historyLimit: Int {
@@ -775,7 +778,9 @@ class ClipboardManager: ObservableObject {
         }
         self.isAutoPasteEnabled = UserDefaults.standard.bool(forKey: AutoPaste.enabledDefaultsKey)
         self.items = PersistenceManager.load()
-        ImageThumbnails.shared.isItemPresent = { [weak self] itemID in self?.items.contains { $0.id == itemID } ?? false }
+        Task { @MainActor [weak self] in
+            ImageThumbnails.shared.isItemPresent = { itemID in self?.items.contains { $0.id == itemID } ?? false }
+        }
     }
 
     func startMonitoring() {
@@ -788,13 +793,11 @@ class ClipboardManager: ObservableObject {
         ) { [weak self] notification in
             let activatedApp = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             if let bundleID = activatedApp?.bundleIdentifier {
-                // `queue: .main` runs this on the main thread, so it can touch main-actor state in place and keep event order.
-                MainActor.assumeIsolated { _ = self?.bundleIDsActivatedSinceLastPoll.insert(bundleID) }
+                self?.bundleIDsActivatedSinceLastPoll.insert(bundleID)
             }
         }
-        // Scheduled from the main thread, so it fires on the main run loop.
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
-            MainActor.assumeIsolated { self.checkClipboard() }
+            self.checkClipboard()
         }
     }
 
@@ -904,7 +907,9 @@ class ClipboardManager: ObservableObject {
 
         let itemID = UUID()
         guard PersistenceManager.writeImageFiles(capturedImage.pngData, thumbnail: capturedImage.thumbnailPNGData, for: itemID) else { return .finished }
-        ImageThumbnails.shared.seed(capturedImage.thumbnailPNGData, for: itemID)
+        // Lands after this synchronous capture has inserted the item; seed skips an item removed before it lands.
+        let thumbnailPNGData = capturedImage.thumbnailPNGData
+        Task { @MainActor in ImageThumbnails.shared.seed(thumbnailPNGData, for: itemID) }
 
         let item = ClipboardItem(
             id: itemID,
@@ -2337,7 +2342,6 @@ struct AboutViewSimple: View {
 }
 
 // MARK: - App Delegate
-@MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem?
     var popover: NSPopover?
@@ -2486,15 +2490,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
-            // Global monitors run their handler on the main thread; handling it in place keeps the isShown check current.
-            MainActor.assumeIsolated {
-                guard let self, self.popover?.isShown == true else { return }
-                // Keep it open while the "choose app" panel is up inside Settings.
-                if self.popover?.contentViewController?.view.window?.attachedSheet?.attachedSheet != nil {
-                    return
-                }
-                self.closePopover()
+            guard let self, self.popover?.isShown == true else { return }
+            // Keep it open while the "choose app" panel is up inside Settings.
+            if self.popover?.contentViewController?.view.window?.attachedSheet?.attachedSheet != nil {
+                return
             }
+            self.closePopover()
         }
     }
 
@@ -2507,15 +2508,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            // `queue: .main` runs this on the main thread; handling it in place keeps the isShown check current.
-            MainActor.assumeIsolated {
-                guard let self, self.popover?.isShown == true else { return }
-                // Keep it open while the "choose app" panel is up inside Settings.
-                if self.popover?.contentViewController?.view.window?.attachedSheet?.attachedSheet != nil {
-                    return
-                }
-                self.closePopover()
+            guard let self, self.popover?.isShown == true else { return }
+            // Keep it open while the "choose app" panel is up inside Settings.
+            if self.popover?.contentViewController?.view.window?.attachedSheet?.attachedSheet != nil {
+                return
             }
+            self.closePopover()
         }
     }
 
@@ -2652,8 +2650,7 @@ if let ownBundleIdentifier = Bundle.main.bundleIdentifier {
     }
 }
 
-// The top-level script isn't main-actor isolated before Swift 6, but it does run on the main thread.
-let delegate = MainActor.assumeIsolated { AppDelegate() }
+let delegate = AppDelegate()
 app.delegate = delegate
 
 app.run()
