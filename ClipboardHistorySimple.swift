@@ -12,23 +12,86 @@ struct ClipboardItem: Identifiable, Codable {
     let content: String
     let timestamp: Date
     let sourceBundleID: String?
+    // Image items have `content == ""`. These fields are optional and have no default, so a
+    // history.json written before images existed still decodes (missing keys become nil).
+    let imageFileName: String?      // "<id>.png" inside images/
+    let imagePixelWidth: Int?
+    let imagePixelHeight: Int?
+    let imageByteCount: Int?        // size of the stored PNG
+    let imageDigest: String?        // SHA-256 hex of the stored PNG, for dedup
 
     init(content: String, timestamp: Date, sourceBundleID: String? = nil) {
-        self.id = UUID()
-        self.content = content
-        self.timestamp = timestamp
-        self.sourceBundleID = sourceBundleID
+        self.init(id: UUID(), content: content, timestamp: timestamp, sourceBundleID: sourceBundleID)
     }
 
     init(id: UUID, content: String, timestamp: Date, sourceBundleID: String?) {
+        self.init(
+            id: id,
+            content: content,
+            timestamp: timestamp,
+            sourceBundleID: sourceBundleID,
+            imageFileName: nil,
+            imagePixelWidth: nil,
+            imagePixelHeight: nil,
+            imageByteCount: nil,
+            imageDigest: nil
+        )
+    }
+
+    init(
+        id: UUID,
+        content: String,
+        timestamp: Date,
+        sourceBundleID: String?,
+        imageFileName: String?,
+        imagePixelWidth: Int?,
+        imagePixelHeight: Int?,
+        imageByteCount: Int?,
+        imageDigest: String?
+    ) {
         self.id = id
         self.content = content
         self.timestamp = timestamp
         self.sourceBundleID = sourceBundleID
+        self.imageFileName = imageFileName
+        self.imagePixelWidth = imagePixelWidth
+        self.imagePixelHeight = imagePixelHeight
+        self.imageByteCount = imageByteCount
+        self.imageDigest = imageDigest
+    }
+
+    var isImage: Bool { imageFileName != nil }
+
+    /// "Image · 1200 × 800 · 2.3 MB" for image items, `nil` for text.
+    var imageCaption: String? {
+        guard isImage else { return nil }
+        var captionParts = ["Image"]
+        if let imagePixelWidth, let imagePixelHeight {
+            captionParts.append("\(imagePixelWidth) × \(imagePixelHeight)")
+        }
+        if let imageByteCount {
+            captionParts.append(ByteCountFormatter.string(fromByteCount: Int64(imageByteCount), countStyle: .memory))
+        }
+        return captionParts.joined(separator: " · ")
+    }
+
+    /// The same item moved to the top with a fresh timestamp, keeping its id, source and image fields.
+    func promoted(at newTimestamp: Date) -> ClipboardItem {
+        ClipboardItem(
+            id: id,
+            content: content,
+            timestamp: newTimestamp,
+            sourceBundleID: sourceBundleID,
+            imageFileName: imageFileName,
+            imagePixelWidth: imagePixelWidth,
+            imagePixelHeight: imagePixelHeight,
+            imageByteCount: imageByteCount,
+            imageDigest: imageDigest
+        )
     }
 
     var displayText: String {
-        String(content.prefix(100))
+        imageCaption ?? String(content.prefix(100))
     }
 
     var timeAgo: String {
@@ -112,42 +175,140 @@ enum ItemSizeLimit {
     }
 }
 
+// MARK: - Image Files
+/// File names for saved images inside `images/`. Capture, the sweep and the row all build names here, so they can't drift apart.
+enum ImageFiles {
+    static func fullName(for itemID: UUID) -> String {
+        "\(itemID.uuidString).png"
+    }
+
+    static func thumbnailName(for itemID: UUID) -> String {
+        "\(itemID.uuidString)-thumbnail.png"
+    }
+}
+
 // MARK: - Persistence
 struct PersistenceManager {
-    private static var storageURL: URL {
+    private static var storageDirectoryURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let appDir = appSupport.appendingPathComponent("ClipboardHistory")
         if !FileManager.default.fileExists(atPath: appDir.path) {
             try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
         }
-        return appDir.appendingPathComponent("history.json")
+        return appDir
     }
+
+    private static var storageURL: URL {
+        storageDirectoryURL.appendingPathComponent("history.json")
+    }
+
+    /// Saved images and their thumbnails. Created on the first image write.
+    static var imagesDirectoryURL: URL {
+        storageDirectoryURL.appendingPathComponent("images", isDirectory: true)
+    }
+
+    /// Set by `load()` when history.json is there but can't be read or decoded. For the rest of the session
+    /// nothing is saved, swept or written to images/, so the files stay as they were for a manual fix or a later launch.
+    /// Written once on the main thread before any save is queued.
+    private(set) static var persistenceDisabled = false
 
     /// Serial, so saves reach the disk in the order they were requested and the file never goes back to an older list.
     private static let saveQueue = DispatchQueue(label: "com.clipboardhistory.app.persistence", qos: .utility)
 
     /// Encodes and writes in the background. `items` is a value snapshot, so later changes on the main thread don't affect it.
     static func save(_ items: [ClipboardItem]) {
+        guard !persistenceDisabled else { return }
         saveQueue.async { write(items) }
     }
 
     /// Writes after every earlier save has finished, and returns only once this one is on disk. For quitting; call from the main thread only.
     static func saveAndWait(_ items: [ClipboardItem]) {
+        guard !persistenceDisabled else { return }
         saveQueue.sync { write(items) }
     }
 
-    private static func write(_ items: [ClipboardItem]) {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(items) else { return }
-        try? data.write(to: storageURL, options: .atomic)
+    /// Writes an image's PNG and thumbnail into images/ after every queued save has finished, and returns whether both landed.
+    /// If either write fails, whatever was written for `itemID` is removed. Call from the main thread only (it waits on the save queue).
+    static func writeImageFiles(_ pngData: Data, thumbnail thumbnailData: Data, for itemID: UUID) -> Bool {
+        guard !persistenceDisabled else { return false }
+        return saveQueue.sync {
+            let fileManager = FileManager.default
+            let fullImageURL = imagesDirectoryURL.appendingPathComponent(ImageFiles.fullName(for: itemID))
+            let thumbnailURL = imagesDirectoryURL.appendingPathComponent(ImageFiles.thumbnailName(for: itemID))
+            do {
+                try fileManager.createDirectory(at: imagesDirectoryURL, withIntermediateDirectories: true)
+                try pngData.write(to: fullImageURL, options: .atomic)
+                try thumbnailData.write(to: thumbnailURL, options: .atomic)
+                return true
+            } catch {
+                NSLog("ClipboardHistory: could not write image files for \(itemID): \(error)")
+                try? fileManager.removeItem(at: fullImageURL)
+                try? fileManager.removeItem(at: thumbnailURL)
+                return false
+            }
+        }
     }
 
+    /// Runs on `saveQueue`.
+    private static func write(_ items: [ClipboardItem]) {
+        guard !persistenceDisabled else { return }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        do {
+            let data = try encoder.encode(items)
+            try data.write(to: storageURL, options: .atomic)
+        } catch {
+            // The sweep must not run after a failed write: the file on disk may still list images this snapshot dropped, or the reverse.
+            NSLog("ClipboardHistory: could not save history: \(error)")
+            return
+        }
+        removeImageFiles(notReferencedBy: items)
+    }
+
+    /// Deletes every file in images/ that no item in `items` points to (full image or thumbnail).
+    /// A plain function, so it runs inside whichever `saveQueue` block calls it.
+    private static func removeImageFiles(notReferencedBy items: [ClipboardItem]) {
+        let fileManager = FileManager.default
+        guard let fileURLs = try? fileManager.contentsOfDirectory(at: imagesDirectoryURL, includingPropertiesForKeys: nil) else { return }
+        var referencedFileNames = Set<String>()
+        for item in items where item.isImage {
+            if let imageFileName = item.imageFileName { referencedFileNames.insert(imageFileName) }
+            referencedFileNames.insert(ImageFiles.thumbnailName(for: item.id))
+        }
+        for fileURL in fileURLs where !referencedFileNames.contains(fileURL.lastPathComponent) {
+            do {
+                try fileManager.removeItem(at: fileURL)
+            } catch {
+                NSLog("ClipboardHistory: could not remove unused image file \(fileURL.lastPathComponent): \(error)")
+            }
+        }
+    }
+
+    /// A missing history.json is a fresh start. A file that is there but can't be read or decoded leaves the store alone
+    /// and turns persistence off for this session (see `persistenceDisabled`). After a good load, files in images/ that
+    /// no item references are swept.
     static func load() -> [ClipboardItem] {
-        guard let data = try? Data(contentsOf: storageURL) else { return [] }
+        let data: Data
+        do {
+            data = try Data(contentsOf: storageURL)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return []
+        } catch {
+            NSLog("ClipboardHistory: could not read history, leaving it untouched and not saving this session: \(error)")
+            persistenceDisabled = true
+            return []
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([ClipboardItem].self, from: data)) ?? []
+        do {
+            let loadedItems = try decoder.decode([ClipboardItem].self, from: data)
+            saveQueue.async { removeImageFiles(notReferencedBy: loadedItems) }
+            return loadedItems
+        } catch {
+            NSLog("ClipboardHistory: could not decode history, leaving it untouched and not saving this session: \(error)")
+            persistenceDisabled = true
+            return []
+        }
     }
 }
 
@@ -355,7 +516,7 @@ class ClipboardManager: ObservableObject {
         lastChangeCount = pasteboard.changeCount
 
         // Move the copied item to the top with a fresh timestamp, keeping its id and source.
-        let promotedItem = ClipboardItem(id: item.id, content: item.content, timestamp: Date(), sourceBundleID: item.sourceBundleID)
+        let promotedItem = item.promoted(at: Date())
         items.removeAll { $0.id == item.id }
         items.insert(promotedItem, at: 0)
         PersistenceManager.save(items)
@@ -1988,6 +2149,24 @@ extension AppDelegate: NSPopoverDelegate {
 // MARK: - Main
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+
+// Only one copy may run: two copies fight over history.json, and one copy's image sweep would delete the other's files.
+// This runs before AppDelegate() creates the ClipboardManager (which loads the history). exit() skips
+// applicationWillTerminate, so the rejected copy never saves.
+if let ownBundleIdentifier = Bundle.main.bundleIdentifier {
+    let otherRunningCopies = NSRunningApplication.runningApplications(withBundleIdentifier: ownBundleIdentifier)
+        .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+    if let runningCopy = otherRunningCopies.first {
+        let alreadyRunningAlert = NSAlert()
+        alreadyRunningAlert.messageText = "Clipboard History is already running"
+        alreadyRunningAlert.informativeText = "Look for its icon in the menu bar."
+        alreadyRunningAlert.addButton(withTitle: "OK")
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        alreadyRunningAlert.runModal()
+        runningCopy.activate(options: [])
+        exit(0)
+    }
+}
 
 let delegate = AppDelegate()
 app.delegate = delegate
