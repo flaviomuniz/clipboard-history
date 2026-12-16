@@ -695,14 +695,26 @@ class ClipboardManager: ObservableObject {
         let changeCount = pasteboard.changeCount
         let currentFrontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
 
+        // The source context (the previous frontmost app and the apps activated since the last poll) is cleared only when this
+        // poll reaches a final decision. A generation mismatch retries on the next poll, which needs the accumulated candidates.
+        var keepsSourceContextForRetry = false
         defer {
-            frontmostBundleIDAtLastPoll = currentFrontmostBundleID
-            bundleIDsActivatedSinceLastPoll.removeAll()
+            if !keepsSourceContextForRetry {
+                frontmostBundleIDAtLastPoll = currentFrontmostBundleID
+                bundleIDsActivatedSinceLastPoll.removeAll()
+            }
         }
 
         guard changeCount != lastChangeCount else { return }
         let previousChangeCount = lastChangeCount
         lastChangeCount = changeCount
+
+        // Every "the pasteboard moved to another generation" path ends here: save nothing, let the next poll see the new
+        // changeCount and run the privacy checks again, and keep the source context for that retry.
+        func retryNextPollBecausePasteboardChanged() {
+            lastChangeCount = previousChangeCount
+            keepsSourceContextForRetry = true
+        }
 
         // Check privacy markers before reading any content.
         let pasteboardTypes = pasteboard.types ?? []
@@ -727,13 +739,17 @@ class ClipboardManager: ObservableObject {
         // Read the plain text once, and only trust it if the pasteboard still holds the generation the privacy checks above ran
         // on. On a change, save nothing and leave lastChangeCount where it was, so the next poll sees the new changeCount and
         // runs the privacy checks again.
-        guard pasteboard.changeCount == changeCount else { lastChangeCount = previousChangeCount; return }
+        guard pasteboard.changeCount == changeCount else { return retryNextPollBecausePasteboardChanged() }
         let plainTextOnPasteboard = pasteboard.string(forType: .string)
-        guard pasteboard.changeCount == changeCount else { lastChangeCount = previousChangeCount; return }
+        guard pasteboard.changeCount == changeCount else { return retryNextPollBecausePasteboardChanged() }
 
-        // Image or text, after the privacy checks and before any payload is read for saving.
-        if let imageItem = ImageCapture.imageItemToSave(on: pasteboard, plainText: plainTextOnPasteboard) {
-            captureImage(from: imageItem, on: pasteboard, changeCount: changeCount, sourceBundleID: sourceBundleID)
+        // Image or text, after the privacy checks and before any payload is read for saving. The classification reads the
+        // pasteboard's items and types again, so it is checked against the generation before either branch is taken.
+        let imageItemToSave = ImageCapture.imageItemToSave(on: pasteboard, plainText: plainTextOnPasteboard)
+        guard pasteboard.changeCount == changeCount else { return retryNextPollBecausePasteboardChanged() }
+        if let imageItem = imageItemToSave {
+            let captureResult = captureImage(from: imageItem, on: pasteboard, changeCount: changeCount, sourceBundleID: sourceBundleID)
+            if captureResult == .pasteboardChanged { retryNextPollBecausePasteboardChanged() }
             return
         }
 
@@ -751,19 +767,26 @@ class ClipboardManager: ObservableObject {
 
     /// Saves the copied image. Everything that can fail (read, cap, decode, file writes) happens before the history is touched,
     /// so a failed capture leaves the list, its dedup and its trim exactly as they were.
-    private func captureImage(from imageItem: NSPasteboardItem, on pasteboard: NSPasteboard, changeCount: Int, sourceBundleID: String?) {
+    private enum ImageCaptureOutcome {
+        case finished
+        /// The pasteboard moved to another generation while the image was read; the caller retries on the next poll.
+        case pasteboardChanged
+    }
+
+    private func captureImage(from imageItem: NSPasteboardItem, on pasteboard: NSPasteboard, changeCount: Int, sourceBundleID: String?) -> ImageCaptureOutcome {
         // Recovery mode keeps text in memory only; an image row would have no PNG to copy back.
-        guard !PersistenceManager.persistenceDisabled else { return }
+        guard !PersistenceManager.persistenceDisabled else { return .finished }
         let readResult = ImageCapture.read(
             from: imageItem,
             on: pasteboard,
             expectedChangeCount: changeCount,
             maximumBytes: maximumImageSizeInBytes
         )
-        guard case .captured(let capturedImage) = readResult else { return }
+        if case .pasteboardChanged = readResult { return .pasteboardChanged }
+        guard case .captured(let capturedImage) = readResult else { return .finished }
 
         let itemID = UUID()
-        guard PersistenceManager.writeImageFiles(capturedImage.pngData, thumbnail: capturedImage.thumbnailPNGData, for: itemID) else { return }
+        guard PersistenceManager.writeImageFiles(capturedImage.pngData, thumbnail: capturedImage.thumbnailPNGData, for: itemID) else { return .finished }
 
         let item = ClipboardItem(
             id: itemID,
@@ -780,6 +803,7 @@ class ClipboardManager: ObservableObject {
         items.insert(item, at: 0)
         trimItemsToHistoryLimit()
         PersistenceManager.save(items)
+        return .finished
     }
 
     /// Puts `item` on the pasteboard and promotes it. Returns false when nothing was promoted: an image whose file is confirmed
