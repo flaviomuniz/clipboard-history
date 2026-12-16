@@ -315,6 +315,17 @@ enum ImageCapture {
     }
 
     /// Converts the representation with the most pixels (a multi-rep TIFF holds several sizes).
+    static func digest(of pngData: Data) -> String {
+        SHA256.hash(data: pngData).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// True when `pngData` is a decodable PNG.
+    static func isDecodablePNG(_ pngData: Data) -> Bool {
+        let noCacheOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let imageSource = CGImageSourceCreateWithData(pngData as CFData, noCacheOptions) else { return false }
+        return (CGImageSourceGetType(imageSource) as String?) == UTType.png.identifier && CGImageSourceGetCount(imageSource) > 0
+    }
+
     static func pngData(fromTIFF tiffData: Data) -> Data? {
         let bitmapReps = NSBitmapImageRep.imageReps(with: tiffData).compactMap { $0 as? NSBitmapImageRep }
         guard let largestRep = bitmapReps.max(by: { $0.pixelsWide * $0.pixelsHigh < $1.pixelsWide * $1.pixelsHigh }) else { return nil }
@@ -338,7 +349,7 @@ enum ImageCapture {
         ] as CFDictionary
         guard let thumbnailImage = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, thumbnailOptions),
               let thumbnailPNGData = encodePNG(thumbnailImage) else { return nil }
-        let digest = SHA256.hash(data: pngData).map { String(format: "%02x", $0) }.joined()
+        let digest = ImageCapture.digest(of: pngData)
         return CapturedImage(
             pngData: pngData,
             pixelWidth: pixelWidth,
@@ -405,6 +416,7 @@ final class ImageThumbnails: ObservableObject {
 }
 
 /// One row thumbnail. Observes the cache so it redraws when a background load lands.
+@MainActor
 struct ImageThumbnailView: View {
     let itemID: UUID
     @ObservedObject private var thumbnails = ImageThumbnails.shared
@@ -649,7 +661,8 @@ enum AutoPaste {
 
     /// Activates `targetApp` and pastes into it. Does nothing when there is no live target,
     /// the target is this app, or the permission is missing.
-    static func paste(into targetApp: NSRunningApplication?) {
+    /// `expectedChangeCount` is the pasteboard's changeCount right after the copy; the paste is skipped if it has moved by the time ⌘V would post.
+    static func paste(into targetApp: NSRunningApplication?, expectedChangeCount: Int) {
         guard let targetApp,
               !targetApp.isTerminated,
               targetApp.bundleIdentifier != Bundle.main.bundleIdentifier,
@@ -662,7 +675,7 @@ enum AutoPaste {
             DispatchQueue.main.asyncAfter(deadline: .now() + keystrokeDelay) {
                 guard !targetApp.isTerminated,
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == targetProcessIdentifier else { return }
-                postCommandV()
+                postCommandVIfClipboardUnchanged(expectedChangeCount: expectedChangeCount)
             }
         }
 
@@ -702,6 +715,17 @@ enum AutoPaste {
             if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
             observer = nil
         }
+    }
+
+    /// Skips the paste when something else wrote to the clipboard since the copy, so ⌘V never pastes content the user didn't pick.
+    /// `currentChangeCount` and `post` are parameters so a test can drive it without the real pasteboard or keystrokes.
+    static func postCommandVIfClipboardUnchanged(
+        expectedChangeCount: Int,
+        currentChangeCount: () -> Int = { NSPasteboard.general.changeCount },
+        post: () -> Void = postCommandV
+    ) {
+        guard currentChangeCount() == expectedChangeCount else { return }
+        post()
     }
 
     private static func postCommandV() {
@@ -753,6 +777,8 @@ class ClipboardManager: ObservableObject {
     }
     private var timer: Timer?
     private var lastChangeCount = 0
+    /// The pasteboard's changeCount right after the last successful `copyItem` write; auto-paste cancels if it has moved.
+    private(set) var lastCopiedChangeCount = 0
     private var frontmostBundleIDAtLastPoll: String?
     private var bundleIDsActivatedSinceLastPoll = Set<String>()
     private var activationObserver: NSObjectProtocol?
@@ -956,6 +982,17 @@ class ClipboardManager: ObservableObject {
                 NSLog("ClipboardHistory: could not read image \(item.id)")
                 return false
             }
+            // A truncated or replaced file must not clear the clipboard. Check the digest, or a PNG decode for a row without one.
+            let isIntact: Bool
+            if let storedDigest = item.imageDigest {
+                isIntact = ImageCapture.digest(of: pngData) == storedDigest
+            } else {
+                isIntact = ImageCapture.isDecodablePNG(pngData)
+            }
+            guard isIntact else {
+                NSLog("ClipboardHistory: image \(item.id) on disk does not match what was saved")
+                return false
+            }
             let pasteboardItem = NSPasteboardItem()
             guard pasteboardItem.setData(pngData, forType: .png) else {
                 NSLog("ClipboardHistory: could not prepare image \(item.id) for the pasteboard")
@@ -978,6 +1015,7 @@ class ClipboardManager: ObservableObject {
             }
         }
 
+        lastCopiedChangeCount = lastChangeCount
         // Move the copied item to the top with a fresh timestamp, keeping its id and source.
         let promotedItem = item.promoted(at: Date())
         // One assignment, so the `items` observer never sees the id missing and evicts its thumbnail.
@@ -2484,7 +2522,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Pastes into the app recorded when the history opened, then forgets it so it is never reused.
     func pasteIntoPreviousAppIfEnabled() {
         guard manager.isAutoPasteEnabled else { return }
-        AutoPaste.paste(into: previousFrontmostApp)
+        AutoPaste.paste(into: previousFrontmostApp, expectedChangeCount: manager.lastCopiedChangeCount)
         previousFrontmostApp = nil
     }
 
