@@ -74,9 +74,9 @@ With Paste after copying on in Settings, Return and Cmd+1 to Cmd+9 also paste th
 
 ## How It Works
 
-ClipboardHistory monitors your system clipboard every 0.5 seconds. When it detects a new text copy, it saves it to a local JSON file at `~/Library/Application Support/ClipboardHistory/history.json`. The history persists across app restarts and system reboots. Text copies over the size limit (100 KB by default, changeable in Settings) are skipped entirely, so every item in the history pastes back exactly as it was copied.
+ClipboardHistory monitors your system clipboard every 0.5 seconds. When it detects a new text copy, it saves it to a local JSON file at `~/Library/Application Support/ClipboardHistory/history.json`. The history persists across app restarts and system reboots. Text copies over the size limit (100 KB by default, changeable in Settings) are skipped entirely, so every saved text pastes back exactly as it was copied.
 
-Copied PNG and TIFF images are saved as PNG files in the `images/` folder next to `history.json`. Images over the image size limit (10 MB by default, changeable in Settings) are skipped, not shrunk. Copying the same image again doesn't add a second row. When a copy holds both text and an image, the text is saved. The exception is a browser's Copy Image, where the text is only the image's URL, so the image is saved. Copying a file in Finder still saves its name.
+Copied PNG and TIFF images are stored as PNG files in the `images/` folder next to `history.json`, and they paste back as PNG. Images over the image size limit (10 MB by default, changeable in Settings) are skipped, not shrunk. Copying the same image again doesn't add a second row. An image is saved when the copy has no text, or when its only text is a single link (as with a browser's Copy Image), and the copy has no rich text or file. Any other copy that holds text saves the text. Copying a file in Finder still saves its name.
 
 Only one copy of the app runs at a time. A second copy shows a message and quits.
 
@@ -105,6 +105,7 @@ ClipboardHistory/
 - All data is stored locally on your Mac
 - No network requests, no analytics, no telemetry
 - Completely open-source for auditing
+- Copies marked as passwords and copies from ignored apps are skipped for images too
 - History stored at `~/Library/Application Support/ClipboardHistory/`, with saved images in its `images/` folder
 - Accessibility access is only requested if you turn on Paste after copying, and is used only to send Cmd+V to the app you were using
 
