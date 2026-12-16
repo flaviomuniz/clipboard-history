@@ -998,23 +998,25 @@ class ClipboardManager: ObservableObject {
                 NSLog("ClipboardHistory: could not prepare image \(item.id) for the pasteboard")
                 return false
             }
-            pasteboard.clearContents()
+            let ownedChangeCount = pasteboard.clearContents()
             let wasWritten = pasteboard.writeObjects([pasteboardItem])
-            lastChangeCount = pasteboard.changeCount
+            lastChangeCount = ownedChangeCount
             guard wasWritten else {
                 NSLog("ClipboardHistory: could not put image \(item.id) on the pasteboard")
                 return false
             }
         } else {
-            pasteboard.clearContents()
+            let ownedChangeCount = pasteboard.clearContents()
             let wasWritten = pasteboard.setString(item.content, forType: .string)
-            lastChangeCount = pasteboard.changeCount
+            lastChangeCount = ownedChangeCount
             guard wasWritten else {
                 NSLog("ClipboardHistory: could not put text \(item.id) on the pasteboard")
                 return false
             }
         }
 
+        // The generation clearContents() gave us, not a later read: if another app took the clipboard
+        // after our write, the poll captures its copy and auto-paste sees the count moved and skips ⌘V.
         lastCopiedChangeCount = lastChangeCount
         // Move the copied item to the top with a fresh timestamp, keeping its id and source.
         let promotedItem = item.promoted(at: Date())
