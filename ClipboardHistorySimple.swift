@@ -516,15 +516,21 @@ struct PersistenceManager {
         return saveQueue.sync { readImageFile(named: fileName) }
     }
 
-    /// Same read, queued behind earlier saves on `saveQueue` without blocking the caller; `completion` runs on the main actor.
+    /// Best-effort reads for row thumbnails. Its own queue, so a thumbnail never waits behind saves or delays the synchronous
+    /// full-image read made when the user picks an image. It does not wait for the sweep, which deletes files on `saveQueue`:
+    /// a thumbnail read that races a sweep only fails, and a failure is not cached, so the next redraw retries.
+    private static let thumbnailReadQueue = DispatchQueue(label: "com.clipboardhistory.app.thumbnail-reads", qos: .userInitiated)
+
+    /// Reads off the main thread; `completion` runs on the main actor. Thumbnail publishing is async by design, so the hop back
+    /// is a plain main-queue dispatch.
     static func readImageDataAsync(named fileName: String, completion: @escaping @MainActor (SavedImageReadResult) -> Void) {
         guard isPlainFileName(fileName) else {
-            Task { @MainActor in completion(.missing) }
+            DispatchQueue.main.async { MainActor.assumeIsolated { completion(.missing) } }
             return
         }
-        saveQueue.async {
+        thumbnailReadQueue.async {
             let readResult = readImageFile(named: fileName)
-            Task { @MainActor in completion(readResult) }
+            DispatchQueue.main.async { MainActor.assumeIsolated { completion(readResult) } }
         }
     }
 
@@ -532,7 +538,7 @@ struct PersistenceManager {
         !fileName.isEmpty && fileName == (fileName as NSString).lastPathComponent
     }
 
-    /// Runs on `saveQueue`.
+    /// Runs on `saveQueue` or `thumbnailReadQueue`.
     private static func readImageFile(named fileName: String) -> SavedImageReadResult {
         do {
             let imageData = try Data(contentsOf: imagesDirectoryURL.appendingPathComponent(fileName))
@@ -782,11 +788,13 @@ class ClipboardManager: ObservableObject {
         ) { [weak self] notification in
             let activatedApp = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             if let bundleID = activatedApp?.bundleIdentifier {
-                Task { @MainActor in self?.bundleIDsActivatedSinceLastPoll.insert(bundleID) }
+                // `queue: .main` runs this on the main thread, so it can touch main-actor state in place and keep event order.
+                MainActor.assumeIsolated { _ = self?.bundleIDsActivatedSinceLastPoll.insert(bundleID) }
             }
         }
+        // Scheduled from the main thread, so it fires on the main run loop.
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
-            Task { @MainActor in self.checkClipboard() }
+            MainActor.assumeIsolated { self.checkClipboard() }
         }
     }
 
@@ -2333,12 +2341,9 @@ struct AboutViewSimple: View {
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem?
     var popover: NSPopover?
-    // Lazy, so `AppDelegate()` can run from the top-level script, which is not main-actor isolated before Swift 6.
-    private(set) lazy var manager = ClipboardManager()
+    let manager = ClipboardManager()
     let navigationState = HistoryNavigationState()
     private var outsideClickMonitor: Any?
-
-    nonisolated override init() { super.init() }
     private var appDeactivationObserver: NSObjectProtocol?
     private var historyKeyMonitor: Any?
     /// The ⌘⌫/⌘⌦ key whose press deleted a row, so its repeats are swallowed even after list focus is gone.
@@ -2481,7 +2486,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
-            Task { @MainActor in
+            // Global monitors run their handler on the main thread; handling it in place keeps the isShown check current.
+            MainActor.assumeIsolated {
                 guard let self, self.popover?.isShown == true else { return }
                 // Keep it open while the "choose app" panel is up inside Settings.
                 if self.popover?.contentViewController?.view.window?.attachedSheet?.attachedSheet != nil {
@@ -2501,7 +2507,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
+            // `queue: .main` runs this on the main thread; handling it in place keeps the isShown check current.
+            MainActor.assumeIsolated {
                 guard let self, self.popover?.isShown == true else { return }
                 // Keep it open while the "choose app" panel is up inside Settings.
                 if self.popover?.contentViewController?.view.window?.attachedSheet?.attachedSheet != nil {
@@ -2645,7 +2652,8 @@ if let ownBundleIdentifier = Bundle.main.bundleIdentifier {
     }
 }
 
-let delegate = AppDelegate()
+// The top-level script isn't main-actor isolated before Swift 6, but it does run on the main thread.
+let delegate = MainActor.assumeIsolated { AppDelegate() }
 app.delegate = delegate
 
 app.run()
