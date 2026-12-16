@@ -77,6 +77,13 @@ struct ClipboardItem: Identifiable, Codable {
         return captionParts.joined(separator: " · ")
     }
 
+    /// "Image, 1200 by 800 pixels" for VoiceOver, `nil` for text.
+    var imageAccessibilityLabel: String? {
+        guard isImage else { return nil }
+        guard let imagePixelWidth, let imagePixelHeight else { return "Image" }
+        return "Image, \(imagePixelWidth) by \(imagePixelHeight) pixels"
+    }
+
     /// The same item moved to the top with a fresh timestamp, keeping its id, source and image fields.
     func promoted(at newTimestamp: Date) -> ClipboardItem {
         ClipboardItem(
@@ -343,6 +350,31 @@ enum ImageCapture {
         CGImageDestinationAddImage(destination, image, nil)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return encodedData as Data
+    }
+}
+
+// MARK: - Image Thumbnails
+/// Row thumbnails by item id. Capture seeds it with the thumbnail it just made, so a live row never looks for a file that
+/// isn't written yet; a row that misses loads `<id>-thumbnail.png` and caches only a successful load, never a miss.
+@MainActor
+enum ImageThumbnails {
+    // NSCache is thread-safe (hence nonisolated(unsafe)), so the capture path, which runs on the main run loop but isn't
+    // actor-annotated, can seed it directly.
+    nonisolated(unsafe) private static let thumbnailsByItemID = NSCache<NSUUID, NSImage>()
+
+    nonisolated static func seed(_ thumbnailPNGData: Data, for itemID: UUID) {
+        guard let thumbnail = NSImage(data: thumbnailPNGData) else { return }
+        thumbnailsByItemID.setObject(thumbnail, forKey: itemID as NSUUID)
+    }
+
+    /// The cached thumbnail, else the thumbnail file read synchronously (a few KB, and only for rows the lazy list builds);
+    /// `nil` when the file is missing or unreadable, so the row shows the placeholder and tries again on its next redraw.
+    static func thumbnail(for itemID: UUID) -> NSImage? {
+        if let cachedThumbnail = thumbnailsByItemID.object(forKey: itemID as NSUUID) { return cachedThumbnail }
+        guard case .data(let thumbnailData) = PersistenceManager.readImageData(named: ImageFiles.thumbnailName(for: itemID)),
+              let loadedThumbnail = NSImage(data: thumbnailData) else { return nil }
+        thumbnailsByItemID.setObject(loadedThumbnail, forKey: itemID as NSUUID)
+        return loadedThumbnail
     }
 }
 
@@ -801,6 +833,7 @@ class ClipboardManager: ObservableObject {
 
         let itemID = UUID()
         guard PersistenceManager.writeImageFiles(capturedImage.pngData, thumbnail: capturedImage.thumbnailPNGData, for: itemID) else { return .finished }
+        ImageThumbnails.seed(capturedImage.thumbnailPNGData, for: itemID)
 
         let item = ClipboardItem(
             id: itemID,
@@ -1886,7 +1919,8 @@ struct HistoryView: View {
             // List
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(spacing: 2) {
+                    // Lazy so a cold open only builds (and loads thumbnails for) the rows on screen. scrollTo(id) still works.
+                    LazyVStack(spacing: 2) {
                         ForEach(Array(filteredItems.enumerated()), id: \.element.id) { index, item in
                             historyRow(for: item, at: index)
                         }
@@ -2013,9 +2047,13 @@ struct HistoryView: View {
                             .foregroundColor(.secondary)
                     }
                 }
-                Text(item.displayText)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if item.isImage {
+                    imageThumbnailAndCaption(for: item)
+                } else {
+                    Text(item.displayText)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .padding(.vertical, 8)
             .padding(.leading, 8)
@@ -2048,6 +2086,36 @@ struct HistoryView: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(isHighlighted ? .isSelected : [])
+    }
+
+    /// The thumbnail (at most 120 × 60 pt, aspect fit) with the caption beside it, read by VoiceOver as one element.
+    /// The label sits here and not on the row, so the row still reads the source app, the time and the buttons.
+    @MainActor
+    @ViewBuilder
+    private func imageThumbnailAndCaption(for item: ClipboardItem) -> some View {
+        HStack(spacing: 8) {
+            Group {
+                if let thumbnail = ImageThumbnails.thumbnail(for: item.id) {
+                    Image(nsImage: thumbnail)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                } else {
+                    Image(systemName: "photo")
+                        .font(.title2)
+                        .foregroundColor(.secondary)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(maxWidth: 120, maxHeight: 60, alignment: .leading)
+            Text(item.imageCaption ?? "")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(item.imageAccessibilityLabel ?? "Image")
     }
 
     /// Icon of the app the item was copied from, or a dashed placeholder when it's unknown or not installed.
