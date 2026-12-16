@@ -227,23 +227,47 @@ struct PersistenceManager {
         saveQueue.sync { write(items) }
     }
 
+    /// True when `url` is a real directory: a symlink to a directory doesn't count, because the sweep and the writes
+    /// would then act on whatever it points to.
+    private static func isRealDirectory(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]) else { return false }
+        return values.isSymbolicLink != true && values.isDirectory == true
+    }
+
+    /// True when anything at all (file, directory or symlink, even a dangling one) sits at `url`.
+    private static func entryExists(at url: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
+    }
+
     /// Writes an image's PNG and thumbnail into images/ after every queued save has finished, and returns whether both landed.
-    /// If either write fails, whatever was written for `itemID` is removed. Call from the main thread only (it waits on the save queue).
+    /// Refuses (returns false, writes nothing) if images/ exists but isn't a real directory, or if either destination is already
+    /// occupied. If a write fails, only the files this call created are removed. Call from the main thread only (it waits on the save queue).
     static func writeImageFiles(_ pngData: Data, thumbnail thumbnailData: Data, for itemID: UUID) -> Bool {
         guard !persistenceDisabled else { return false }
         return saveQueue.sync {
             let fileManager = FileManager.default
-            let fullImageURL = imagesDirectoryURL.appendingPathComponent(ImageFiles.fullName(for: itemID))
-            let thumbnailURL = imagesDirectoryURL.appendingPathComponent(ImageFiles.thumbnailName(for: itemID))
+            let imagesURL = imagesDirectoryURL
+            let fullImageURL = imagesURL.appendingPathComponent(ImageFiles.fullName(for: itemID))
+            let thumbnailURL = imagesURL.appendingPathComponent(ImageFiles.thumbnailName(for: itemID))
+            if entryExists(at: imagesURL) && !isRealDirectory(imagesURL) {
+                NSLog("ClipboardHistory: images/ is not a real directory, not writing image files for \(itemID)")
+                return false
+            }
+            if entryExists(at: fullImageURL) || entryExists(at: thumbnailURL) {
+                NSLog("ClipboardHistory: image destination already occupied for \(itemID), not writing")
+                return false
+            }
+            var createdFileURLs: [URL] = []
             do {
-                try fileManager.createDirectory(at: imagesDirectoryURL, withIntermediateDirectories: true)
+                try fileManager.createDirectory(at: imagesURL, withIntermediateDirectories: true)
                 try pngData.write(to: fullImageURL, options: .atomic)
+                createdFileURLs.append(fullImageURL)
                 try thumbnailData.write(to: thumbnailURL, options: .atomic)
+                createdFileURLs.append(thumbnailURL)
                 return true
             } catch {
                 NSLog("ClipboardHistory: could not write image files for \(itemID): \(error)")
-                try? fileManager.removeItem(at: fullImageURL)
-                try? fileManager.removeItem(at: thumbnailURL)
+                for createdFileURL in createdFileURLs { try? fileManager.removeItem(at: createdFileURL) }
                 return false
             }
         }
@@ -265,17 +289,24 @@ struct PersistenceManager {
         removeImageFiles(notReferencedBy: items)
     }
 
-    /// Deletes every file in images/ that no item in `items` points to (full image or thumbnail).
+    /// Deletes every regular file in images/ that no item in `items` points to (full image or thumbnail).
+    /// Skipped when images/ isn't a real directory; subdirectories, symlinks and hidden files are left alone.
     /// A plain function, so it runs inside whichever `saveQueue` block calls it.
     private static func removeImageFiles(notReferencedBy items: [ClipboardItem]) {
         let fileManager = FileManager.default
-        guard let fileURLs = try? fileManager.contentsOfDirectory(at: imagesDirectoryURL, includingPropertiesForKeys: nil) else { return }
+        guard isRealDirectory(imagesDirectoryURL),
+              let fileURLs = try? fileManager.contentsOfDirectory(
+                  at: imagesDirectoryURL,
+                  includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                  options: [.skipsHiddenFiles]) else { return }
         var referencedFileNames = Set<String>()
         for item in items where item.isImage {
             if let imageFileName = item.imageFileName { referencedFileNames.insert(imageFileName) }
             referencedFileNames.insert(ImageFiles.thumbnailName(for: item.id))
         }
         for fileURL in fileURLs where !referencedFileNames.contains(fileURL.lastPathComponent) {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true, values.isSymbolicLink != true else { continue }
             do {
                 try fileManager.removeItem(at: fileURL)
             } catch {
