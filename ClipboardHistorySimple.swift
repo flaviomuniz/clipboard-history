@@ -355,26 +355,62 @@ enum ImageCapture {
 
 // MARK: - Image Thumbnails
 /// Row thumbnails by item id. Capture seeds it with the thumbnail it just made, so a live row never looks for a file that
-/// isn't written yet; a row that misses loads `<id>-thumbnail.png` and caches only a successful load, never a miss.
+/// isn't written yet. A row that misses gets `nil` (the placeholder) and starts one background load of
+/// `<id>-thumbnail.png`; the load never blocks the main thread. Only a successful load is cached, and only while the item is
+/// still in the history, so a failure retries on the next redraw and a removed item cannot be cached back in.
 @MainActor
-enum ImageThumbnails {
-    // NSCache is thread-safe (hence nonisolated(unsafe)), so the capture path, which runs on the main run loop but isn't
-    // actor-annotated, can seed it directly.
-    nonisolated(unsafe) private static let thumbnailsByItemID = NSCache<NSUUID, NSImage>()
+final class ImageThumbnails: ObservableObject {
+    static let shared = ImageThumbnails()
 
-    nonisolated static func seed(_ thumbnailPNGData: Data, for itemID: UUID) {
+    /// Whether an item id is still in the history. `ClipboardManager` installs the real check.
+    var isItemPresent: (UUID) -> Bool = { _ in true }
+
+    private let thumbnailsByItemID = NSCache<NSUUID, NSImage>()
+    private var itemIDsBeingLoaded = Set<UUID>()
+
+    init() {}
+
+    func seed(_ thumbnailPNGData: Data, for itemID: UUID) {
         guard let thumbnail = NSImage(data: thumbnailPNGData) else { return }
         thumbnailsByItemID.setObject(thumbnail, forKey: itemID as NSUUID)
     }
 
-    /// The cached thumbnail, else the thumbnail file read synchronously (a few KB, and only for rows the lazy list builds);
-    /// `nil` when the file is missing or unreadable, so the row shows the placeholder and tries again on its next redraw.
-    static func thumbnail(for itemID: UUID) -> NSImage? {
+    /// The cached thumbnail, or `nil` after starting (at most one) background load; `objectWillChange` fires when it lands.
+    func thumbnail(for itemID: UUID) -> NSImage? {
         if let cachedThumbnail = thumbnailsByItemID.object(forKey: itemID as NSUUID) { return cachedThumbnail }
-        guard case .data(let thumbnailData) = PersistenceManager.readImageData(named: ImageFiles.thumbnailName(for: itemID)),
-              let loadedThumbnail = NSImage(data: thumbnailData) else { return nil }
-        thumbnailsByItemID.setObject(loadedThumbnail, forKey: itemID as NSUUID)
-        return loadedThumbnail
+        guard itemIDsBeingLoaded.insert(itemID).inserted else { return nil }
+        PersistenceManager.readImageDataAsync(named: ImageFiles.thumbnailName(for: itemID)) { [self] readResult in
+            itemIDsBeingLoaded.remove(itemID)
+            guard case .data(let thumbnailData) = readResult,
+                  isItemPresent(itemID),
+                  let loadedThumbnail = NSImage(data: thumbnailData) else { return }
+            thumbnailsByItemID.setObject(loadedThumbnail, forKey: itemID as NSUUID)
+            objectWillChange.send()
+        }
+        return nil
+    }
+
+    func evict(_ itemIDs: Set<UUID>) {
+        for itemID in itemIDs { thumbnailsByItemID.removeObject(forKey: itemID as NSUUID) }
+    }
+}
+
+/// One row thumbnail. Observes the cache so it redraws when a background load lands.
+struct ImageThumbnailView: View {
+    let itemID: UUID
+    @ObservedObject private var thumbnails = ImageThumbnails.shared
+
+    var body: some View {
+        if let thumbnail = thumbnails.thumbnail(for: itemID) {
+            Image(nsImage: thumbnail)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+        } else {
+            Image(systemName: "photo")
+                .font(.title2)
+                .foregroundColor(.secondary)
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -476,18 +512,37 @@ struct PersistenceManager {
     /// name inside images/) reports `.missing`; every other failure is `.unreadable`. Call from the main thread only (it waits
     /// on the save queue).
     static func readImageData(named fileName: String) -> SavedImageReadResult {
-        guard !fileName.isEmpty, fileName == (fileName as NSString).lastPathComponent else { return .missing }
-        return saveQueue.sync {
-            do {
-                let imageData = try Data(contentsOf: imagesDirectoryURL.appendingPathComponent(fileName))
-                return imageData.isEmpty ? .unreadable : .data(imageData)
-            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-                return .missing
-            } catch {
-                let nsError = error as NSError
-                if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) { return .missing }
-                return .unreadable
-            }
+        guard isPlainFileName(fileName) else { return .missing }
+        return saveQueue.sync { readImageFile(named: fileName) }
+    }
+
+    /// Same read, queued behind earlier saves on `saveQueue` without blocking the caller; `completion` runs on the main actor.
+    static func readImageDataAsync(named fileName: String, completion: @escaping @MainActor (SavedImageReadResult) -> Void) {
+        guard isPlainFileName(fileName) else {
+            Task { @MainActor in completion(.missing) }
+            return
+        }
+        saveQueue.async {
+            let readResult = readImageFile(named: fileName)
+            Task { @MainActor in completion(readResult) }
+        }
+    }
+
+    private static func isPlainFileName(_ fileName: String) -> Bool {
+        !fileName.isEmpty && fileName == (fileName as NSString).lastPathComponent
+    }
+
+    /// Runs on `saveQueue`.
+    private static func readImageFile(named fileName: String) -> SavedImageReadResult {
+        do {
+            let imageData = try Data(contentsOf: imagesDirectoryURL.appendingPathComponent(fileName))
+            return imageData.isEmpty ? .unreadable : .data(imageData)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return .missing
+        } catch {
+            let nsError = error as NSError
+            if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) { return .missing }
+            return .unreadable
         }
     }
 
@@ -646,8 +701,15 @@ enum AutoPaste {
 }
 
 // MARK: - Clipboard Manager
+@MainActor
 class ClipboardManager: ObservableObject {
-    @Published var items: [ClipboardItem] = []
+    @Published var items: [ClipboardItem] = [] {
+        // Every removal (delete, Clear All, dedup, trim, purges) goes through here. Promotion keeps the id, so it evicts nothing.
+        didSet {
+            let removedItemIDs = Set(oldValue.map(\.id)).subtracting(items.map(\.id))
+            if !removedItemIDs.isEmpty { ImageThumbnails.shared.evict(removedItemIDs) }
+        }
+    }
     @Published var historyLimit: Int {
         didSet {
             UserDefaults.standard.set(historyLimit, forKey: "historyLimit")
@@ -707,6 +769,7 @@ class ClipboardManager: ObservableObject {
         }
         self.isAutoPasteEnabled = UserDefaults.standard.bool(forKey: AutoPaste.enabledDefaultsKey)
         self.items = PersistenceManager.load()
+        ImageThumbnails.shared.isItemPresent = { [weak self] itemID in self?.items.contains { $0.id == itemID } ?? false }
     }
 
     func startMonitoring() {
@@ -719,11 +782,11 @@ class ClipboardManager: ObservableObject {
         ) { [weak self] notification in
             let activatedApp = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             if let bundleID = activatedApp?.bundleIdentifier {
-                self?.bundleIDsActivatedSinceLastPoll.insert(bundleID)
+                Task { @MainActor in self?.bundleIDsActivatedSinceLastPoll.insert(bundleID) }
             }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
-            self.checkClipboard()
+            Task { @MainActor in self.checkClipboard() }
         }
     }
 
@@ -833,7 +896,7 @@ class ClipboardManager: ObservableObject {
 
         let itemID = UUID()
         guard PersistenceManager.writeImageFiles(capturedImage.pngData, thumbnail: capturedImage.thumbnailPNGData, for: itemID) else { return .finished }
-        ImageThumbnails.seed(capturedImage.thumbnailPNGData, for: itemID)
+        ImageThumbnails.shared.seed(capturedImage.thumbnailPNGData, for: itemID)
 
         let item = ClipboardItem(
             id: itemID,
@@ -896,8 +959,8 @@ class ClipboardManager: ObservableObject {
 
         // Move the copied item to the top with a fresh timestamp, keeping its id and source.
         let promotedItem = item.promoted(at: Date())
-        items.removeAll { $0.id == item.id }
-        items.insert(promotedItem, at: 0)
+        // One assignment, so the `items` observer never sees the id missing and evicts its thumbnail.
+        items = [promotedItem] + items.filter { $0.id != item.id }
         PersistenceManager.save(items)
         return true
     }
@@ -2094,19 +2157,8 @@ struct HistoryView: View {
     @ViewBuilder
     private func imageThumbnailAndCaption(for item: ClipboardItem) -> some View {
         HStack(spacing: 8) {
-            Group {
-                if let thumbnail = ImageThumbnails.thumbnail(for: item.id) {
-                    Image(nsImage: thumbnail)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                } else {
-                    Image(systemName: "photo")
-                        .font(.title2)
-                        .foregroundColor(.secondary)
-                        .accessibilityHidden(true)
-                }
-            }
-            .frame(maxWidth: 120, maxHeight: 60, alignment: .leading)
+            ImageThumbnailView(itemID: item.id)
+                .frame(maxWidth: 120, maxHeight: 60, alignment: .leading)
             Text(item.imageCaption ?? "")
                 .font(.caption)
                 .foregroundColor(.secondary)
@@ -2277,12 +2329,16 @@ struct AboutViewSimple: View {
 }
 
 // MARK: - App Delegate
+@MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem?
     var popover: NSPopover?
-    let manager = ClipboardManager()
+    // Lazy, so `AppDelegate()` can run from the top-level script, which is not main-actor isolated before Swift 6.
+    private(set) lazy var manager = ClipboardManager()
     let navigationState = HistoryNavigationState()
     private var outsideClickMonitor: Any?
+
+    nonisolated override init() { super.init() }
     private var appDeactivationObserver: NSObjectProtocol?
     private var historyKeyMonitor: Any?
     /// The ⌘⌫/⌘⌦ key whose press deleted a row, so its repeats are swallowed even after list focus is gone.
@@ -2425,12 +2481,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
-            guard let self, self.popover?.isShown == true else { return }
-            // Keep it open while the "choose app" panel is up inside Settings.
-            if self.popover?.contentViewController?.view.window?.attachedSheet?.attachedSheet != nil {
-                return
+            Task { @MainActor in
+                guard let self, self.popover?.isShown == true else { return }
+                // Keep it open while the "choose app" panel is up inside Settings.
+                if self.popover?.contentViewController?.view.window?.attachedSheet?.attachedSheet != nil {
+                    return
+                }
+                self.closePopover()
             }
-            self.closePopover()
         }
     }
 
@@ -2443,12 +2501,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self, self.popover?.isShown == true else { return }
-            // Keep it open while the "choose app" panel is up inside Settings.
-            if self.popover?.contentViewController?.view.window?.attachedSheet?.attachedSheet != nil {
-                return
+            Task { @MainActor in
+                guard let self, self.popover?.isShown == true else { return }
+                // Keep it open while the "choose app" panel is up inside Settings.
+                if self.popover?.contentViewController?.view.window?.attachedSheet?.attachedSheet != nil {
+                    return
+                }
+                self.closePopover()
             }
-            self.closePopover()
         }
     }
 
