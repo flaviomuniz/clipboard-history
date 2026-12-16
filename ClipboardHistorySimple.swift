@@ -1,6 +1,8 @@
 #!/usr/bin/env swift
 
 import Cocoa
+import CryptoKit
+import ImageIO
 import SwiftUI
 import ServiceManagement
 import UniformTypeIdentifiers
@@ -175,6 +177,40 @@ enum ItemSizeLimit {
     }
 }
 
+// MARK: - Image Size Limit
+enum ImageSizeLimit {
+    static let defaultsKey = "maximumImageSizeInBytes"
+    /// Stored in UserDefaults to mean "no limit". A missing key (0) and any other value that isn't positive mean the default.
+    static let noLimitStoredValue = -1
+    static let defaultBytes = 10 * 1024 * 1024
+
+    /// Slider stops, smallest first. `nil` means "No limit" and must stay last.
+    static let stops: [Int?] = [
+        1 * 1024 * 1024,
+        5 * 1024 * 1024,
+        10 * 1024 * 1024,
+        25 * 1024 * 1024,
+        50 * 1024 * 1024,
+        nil
+    ]
+
+    /// True when a stored PNG of `byteCount` bytes is larger than `limit`. A `nil` limit means no limit.
+    static func exceeds(byteCount: Int, limit: Int?) -> Bool {
+        guard let limit else { return false }
+        return byteCount > limit
+    }
+
+    /// The byte stop closest to `bytes`; ties go to the smaller stop.
+    static func nearestStop(to bytes: Int) -> Int {
+        let byteStops = stops.compactMap { $0 }
+        var nearestByteStop = byteStops[0]
+        for byteStop in byteStops where abs(byteStop - bytes) < abs(nearestByteStop - bytes) {
+            nearestByteStop = byteStop
+        }
+        return nearestByteStop
+    }
+}
+
 // MARK: - Image Files
 /// File names for saved images inside `images/`. Capture, the sweep and the row all build names here, so they can't drift apart.
 enum ImageFiles {
@@ -184,6 +220,124 @@ enum ImageFiles {
 
     static func thumbnailName(for itemID: UUID) -> String {
         "\(itemID.uuidString)-thumbnail.png"
+    }
+}
+
+// MARK: - Image Capture
+/// Decides whether a copy is an image to save, and turns its bytes into a stored PNG, a thumbnail and a digest.
+/// Takes the pasteboard as a parameter so it can run against a private one.
+enum ImageCapture {
+    /// Schemes of a lone URL that a browser puts next to its "Copy Image" bitmap.
+    static let loneURLSchemes: Set<String> = ["http", "https", "data", "file", "blob"]
+    static let thumbnailMaximumPixelSize = 240
+
+    struct CapturedImage {
+        let pngData: Data
+        let pixelWidth: Int
+        let pixelHeight: Int
+        /// SHA-256 hex of `pngData`.
+        let digest: String
+        let thumbnailPNGData: Data
+    }
+
+    enum ReadResult {
+        case captured(CapturedImage)
+        /// Over the cap, missing or undecodable bytes. Never falls back to saving text.
+        case skipped
+        /// The pasteboard changed while reading; the next poll picks up the new contents.
+        case pasteboardChanged
+    }
+
+    /// The pasteboard item to save as an image, or `nil` when the copy takes the text path.
+    /// Image candidate: the first item with PNG or TIFF, and no item with a file URL (a Finder copy carries an icon TIFF).
+    /// It wins only when the types have no RTF and the plain text is empty or a lone URL.
+    static func imageItemToSave(on pasteboard: NSPasteboard) -> NSPasteboardItem? {
+        let pasteboardItems = pasteboard.pasteboardItems ?? []
+        guard !pasteboardItems.contains(where: { $0.types.contains(.fileURL) }),
+              let imageItem = pasteboardItems.first(where: { $0.types.contains(.png) || $0.types.contains(.tiff) }) else { return nil }
+        guard !(pasteboard.types ?? []).contains(.rtf) else { return nil }
+        let plainText = (pasteboard.string(forType: .string) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return plainText.isEmpty || isLoneURL(plainText) ? imageItem : nil
+    }
+
+    /// `text` has no whitespace inside and a scheme (compared lowercased) from `loneURLSchemes`.
+    static func isLoneURL(_ text: String) -> Bool {
+        guard text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              let scheme = URL(string: text)?.scheme else { return false }
+        return loneURLSchemes.contains(scheme.lowercased())
+    }
+
+    /// Reads the item's PNG, falling back to its TIFF when the PNG is missing or doesn't decode.
+    /// `changeCount` is compared with `expectedChangeCount` right before each data request and after each read.
+    static func read(
+        from imageItem: NSPasteboardItem,
+        on pasteboard: NSPasteboard,
+        expectedChangeCount: Int,
+        maximumBytes: Int?
+    ) -> ReadResult {
+        if imageItem.types.contains(.png) {
+            guard pasteboard.changeCount == expectedChangeCount else { return .pasteboardChanged }
+            let pngData = imageItem.data(forType: .png)
+            guard pasteboard.changeCount == expectedChangeCount else { return .pasteboardChanged }
+            if let pngData, !pngData.isEmpty {
+                // The cap is checked on the raw bytes, before any hashing or thumbnailing.
+                if ImageSizeLimit.exceeds(byteCount: pngData.count, limit: maximumBytes) { return .skipped }
+                if let capturedImage = makeCapturedImage(pngData: pngData) { return .captured(capturedImage) }
+            }
+        }
+        if imageItem.types.contains(.tiff) {
+            guard pasteboard.changeCount == expectedChangeCount else { return .pasteboardChanged }
+            let tiffData = imageItem.data(forType: .tiff)
+            guard pasteboard.changeCount == expectedChangeCount else { return .pasteboardChanged }
+            if let tiffData, !tiffData.isEmpty,
+               let convertedPNGData = pngData(fromTIFF: tiffData),
+               !ImageSizeLimit.exceeds(byteCount: convertedPNGData.count, limit: maximumBytes) {
+                if let capturedImage = makeCapturedImage(pngData: convertedPNGData) { return .captured(capturedImage) }
+            }
+        }
+        return .skipped
+    }
+
+    /// Converts the representation with the most pixels (a multi-rep TIFF holds several sizes).
+    static func pngData(fromTIFF tiffData: Data) -> Data? {
+        let bitmapReps = NSBitmapImageRep.imageReps(with: tiffData).compactMap { $0 as? NSBitmapImageRep }
+        guard let largestRep = bitmapReps.max(by: { $0.pixelsWide * $0.pixelsHigh < $1.pixelsWide * $1.pixelsHigh }) else { return nil }
+        return largestRep.representation(using: .png, properties: [:])
+    }
+
+    /// `nil` when `pngData` isn't a decodable PNG.
+    static func makeCapturedImage(pngData: Data) -> CapturedImage? {
+        let noCacheOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let imageSource = CGImageSourceCreateWithData(pngData as CFData, noCacheOptions),
+              (CGImageSourceGetType(imageSource) as String?) == UTType.png.identifier,
+              CGImageSourceGetCount(imageSource) > 0,
+              let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, noCacheOptions) as? [CFString: Any],
+              let pixelWidth = properties[kCGImagePropertyPixelWidth] as? Int,
+              let pixelHeight = properties[kCGImagePropertyPixelHeight] as? Int,
+              pixelWidth > 0, pixelHeight > 0 else { return nil }
+        let thumbnailOptions = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: thumbnailMaximumPixelSize,
+            kCGImageSourceShouldCache: false
+        ] as CFDictionary
+        guard let thumbnailImage = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, thumbnailOptions),
+              let thumbnailPNGData = encodePNG(thumbnailImage) else { return nil }
+        let digest = SHA256.hash(data: pngData).map { String(format: "%02x", $0) }.joined()
+        return CapturedImage(
+            pngData: pngData,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            digest: digest,
+            thumbnailPNGData: thumbnailPNGData
+        )
+    }
+
+    private static func encodePNG(_ image: CGImage) -> Data? {
+        let encodedData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(encodedData, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return encodedData as Data
     }
 }
 
@@ -270,6 +424,17 @@ struct PersistenceManager {
                 for createdFileURL in createdFileURLs { try? fileManager.removeItem(at: createdFileURL) }
                 return false
             }
+        }
+    }
+
+    /// Reads a saved image after every queued save has finished. `nil` when the file is missing or empty, or when `fileName`
+    /// is anything but a plain file name inside images/. Call from the main thread only (it waits on the save queue).
+    static func readImageData(named fileName: String) -> Data? {
+        guard !fileName.isEmpty, fileName == (fileName as NSString).lastPathComponent else { return nil }
+        return saveQueue.sync {
+            guard let imageData = try? Data(contentsOf: imagesDirectoryURL.appendingPathComponent(fileName)),
+                  !imageData.isEmpty else { return nil }
+            return imageData
         }
     }
 
@@ -450,6 +615,12 @@ class ClipboardManager: ObservableObject {
     @Published var isAutoPasteEnabled: Bool {
         didSet { UserDefaults.standard.set(isAutoPasteEnabled, forKey: AutoPaste.enabledDefaultsKey) }
     }
+    /// Images over this many bytes of stored PNG are not saved; `nil` means no limit. No Settings control yet.
+    @Published var maximumImageSizeInBytes: Int? {
+        didSet {
+            UserDefaults.standard.set(maximumImageSizeInBytes ?? ImageSizeLimit.noLimitStoredValue, forKey: ImageSizeLimit.defaultsKey)
+        }
+    }
     private var timer: Timer?
     private var lastChangeCount = 0
     private var frontmostBundleIDAtLastPoll: String?
@@ -473,6 +644,14 @@ class ClipboardManager: ObservableObject {
         } else {
             self.maximumItemSizeInBytes = ItemSizeLimit.defaultBytes
         }
+        let savedMaximumImageSize = UserDefaults.standard.integer(forKey: ImageSizeLimit.defaultsKey)
+        if savedMaximumImageSize == ImageSizeLimit.noLimitStoredValue {
+            self.maximumImageSizeInBytes = nil
+        } else if savedMaximumImageSize > 0 {
+            self.maximumImageSizeInBytes = ImageSizeLimit.nearestStop(to: savedMaximumImageSize)
+        } else {
+            self.maximumImageSizeInBytes = ImageSizeLimit.defaultBytes
+        }
         self.isAutoPasteEnabled = UserDefaults.standard.bool(forKey: AutoPaste.enabledDefaultsKey)
         self.items = PersistenceManager.load()
     }
@@ -495,8 +674,7 @@ class ClipboardManager: ObservableObject {
         }
     }
 
-    private func checkClipboard() {
-        let pasteboard = NSPasteboard.general
+    func checkClipboard(on pasteboard: NSPasteboard = .general) {
         let changeCount = pasteboard.changeCount
         let currentFrontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
 
@@ -528,29 +706,88 @@ class ClipboardManager: ObservableObject {
             sourceBundleID = currentFrontmostBundleID
         }
 
+        // Image or text, after the privacy checks and before any payload is read for saving.
+        if let imageItem = ImageCapture.imageItemToSave(on: pasteboard) {
+            captureImage(from: imageItem, on: pasteboard, changeCount: changeCount, sourceBundleID: sourceBundleID)
+            return
+        }
+
         if let string = pasteboard.string(forType: .string), !string.isEmpty {
             // Oversized copies (logs, dumps, base64) are skipped, never truncated: a cut-off copy would paste back incomplete.
             if ItemSizeLimit.exceeds(string, limit: maximumItemSizeInBytes) { return }
             let item = ClipboardItem(content: string, timestamp: Date(), sourceBundleID: sourceBundleID)
             // The timer runs on the main run loop; mutate synchronously so copies from the list and polled copies stay in order.
-            items.removeAll { $0.content == item.content }
+            items.removeAll { !$0.isImage && $0.content == item.content }
             items.insert(item, at: 0)
             trimItemsToHistoryLimit()
             PersistenceManager.save(items)
         }
     }
 
-    func copyItem(_ item: ClipboardItem) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(item.content, forType: .string)
-        lastChangeCount = pasteboard.changeCount
+    /// Saves the copied image. Everything that can fail (read, cap, decode, file writes) happens before the history is touched,
+    /// so a failed capture leaves the list, its dedup and its trim exactly as they were.
+    private func captureImage(from imageItem: NSPasteboardItem, on pasteboard: NSPasteboard, changeCount: Int, sourceBundleID: String?) {
+        // Recovery mode keeps text in memory only; an image row would have no PNG to copy back.
+        guard !PersistenceManager.persistenceDisabled else { return }
+        let readResult = ImageCapture.read(
+            from: imageItem,
+            on: pasteboard,
+            expectedChangeCount: changeCount,
+            maximumBytes: maximumImageSizeInBytes
+        )
+        guard case .captured(let capturedImage) = readResult else { return }
+
+        let itemID = UUID()
+        guard PersistenceManager.writeImageFiles(capturedImage.pngData, thumbnail: capturedImage.thumbnailPNGData, for: itemID) else { return }
+
+        let item = ClipboardItem(
+            id: itemID,
+            content: "",
+            timestamp: Date(),
+            sourceBundleID: sourceBundleID,
+            imageFileName: ImageFiles.fullName(for: itemID),
+            imagePixelWidth: capturedImage.pixelWidth,
+            imagePixelHeight: capturedImage.pixelHeight,
+            imageByteCount: capturedImage.pngData.count,
+            imageDigest: capturedImage.digest
+        )
+        items.removeAll { $0.isImage && $0.imageDigest == capturedImage.digest }
+        items.insert(item, at: 0)
+        trimItemsToHistoryLimit()
+        PersistenceManager.save(items)
+    }
+
+    /// Puts `item` on the pasteboard and promotes it. Returns false when nothing was promoted: an image whose file is gone
+    /// (its row is deleted and the clipboard is left alone), or a pasteboard write that failed after the clipboard was cleared
+    /// (the saved image stays, and the clipboard is left cleared, since nothing can restore it).
+    func copyItem(_ item: ClipboardItem, on pasteboard: NSPasteboard = .general) -> Bool {
+        if let imageFileName = item.imageFileName {
+            // Read the PNG and build the pasteboard item before touching the clipboard.
+            guard let pngData = PersistenceManager.readImageData(named: imageFileName) else {
+                deleteItem(item)
+                return false
+            }
+            let pasteboardItem = NSPasteboardItem()
+            let hasPNG = pasteboardItem.setData(pngData, forType: .png)
+            pasteboard.clearContents()
+            let wasWritten = hasPNG && pasteboard.writeObjects([pasteboardItem])
+            lastChangeCount = pasteboard.changeCount
+            guard wasWritten else {
+                NSLog("ClipboardHistory: could not put image \(item.id) on the pasteboard")
+                return false
+            }
+        } else {
+            pasteboard.clearContents()
+            pasteboard.setString(item.content, forType: .string)
+            lastChangeCount = pasteboard.changeCount
+        }
 
         // Move the copied item to the top with a fresh timestamp, keeping its id and source.
         let promotedItem = item.promoted(at: Date())
         items.removeAll { $0.id == item.id }
         items.insert(promotedItem, at: 0)
         PersistenceManager.save(items)
+        return true
     }
 
     func deleteItem(_ item: ClipboardItem) {
@@ -1514,6 +1751,7 @@ struct HistoryView: View {
         } else {
             return manager.items.filter {
                 $0.content.localizedCaseInsensitiveContains(searchText)
+                    || ($0.imageCaption?.localizedCaseInsensitiveContains(searchText) ?? false)
             }
         }
     }
@@ -1635,7 +1873,8 @@ struct HistoryView: View {
 
     /// The one copy path: Copy button, row click, Return and ⌘1–⌘9. The copy also pastes when auto-paste is on.
     private func copyAndClose(_ item: ClipboardItem) {
-        manager.copyItem(item)
+        // A failed copy keeps the popover open and pastes nothing.
+        guard manager.copyItem(item) else { return }
         let appDelegate = NSApp.delegate as? AppDelegate
         appDelegate?.closePopover()
         appDelegate?.pasteIntoPreviousAppIfEnabled()
