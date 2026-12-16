@@ -250,13 +250,14 @@ enum ImageCapture {
 
     /// The pasteboard item to save as an image, or `nil` when the copy takes the text path.
     /// Image candidate: the first item with PNG or TIFF, and no item with a file URL (a Finder copy carries an icon TIFF).
-    /// It wins only when the types have no RTF and the plain text is empty or a lone URL.
-    static func imageItemToSave(on pasteboard: NSPasteboard) -> NSPasteboardItem? {
+    /// It wins only when the types have no RTF and the plain text is empty or a lone URL. `plainText` is the string the caller
+    /// already read from this pasteboard generation, so the image-or-text decision and the text capture use the same string.
+    static func imageItemToSave(on pasteboard: NSPasteboard, plainText rawPlainText: String?) -> NSPasteboardItem? {
         let pasteboardItems = pasteboard.pasteboardItems ?? []
         guard !pasteboardItems.contains(where: { $0.types.contains(.fileURL) }),
               let imageItem = pasteboardItems.first(where: { $0.types.contains(.png) || $0.types.contains(.tiff) }) else { return nil }
         guard !(pasteboard.types ?? []).contains(.rtf) else { return nil }
-        let plainText = (pasteboard.string(forType: .string) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let plainText = (rawPlainText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return plainText.isEmpty || isLoneURL(plainText) ? imageItem : nil
     }
 
@@ -427,14 +428,30 @@ struct PersistenceManager {
         }
     }
 
-    /// Reads a saved image after every queued save has finished. `nil` when the file is missing or empty, or when `fileName`
-    /// is anything but a plain file name inside images/. Call from the main thread only (it waits on the save queue).
-    static func readImageData(named fileName: String) -> Data? {
-        guard !fileName.isEmpty, fileName == (fileName as NSString).lastPathComponent else { return nil }
+    enum SavedImageReadResult {
+        case data(Data)
+        /// The file is confirmed absent, or `fileName` is not a plain file name inside images/.
+        case missing
+        /// The file may exist but could not be read (permissions, I/O error) or is empty. The row must stay.
+        case unreadable
+    }
+
+    /// Reads a saved image after every queued save has finished. Only a confirmed absence (or a name that is not a plain file
+    /// name inside images/) reports `.missing`; every other failure is `.unreadable`. Call from the main thread only (it waits
+    /// on the save queue).
+    static func readImageData(named fileName: String) -> SavedImageReadResult {
+        guard !fileName.isEmpty, fileName == (fileName as NSString).lastPathComponent else { return .missing }
         return saveQueue.sync {
-            guard let imageData = try? Data(contentsOf: imagesDirectoryURL.appendingPathComponent(fileName)),
-                  !imageData.isEmpty else { return nil }
-            return imageData
+            do {
+                let imageData = try Data(contentsOf: imagesDirectoryURL.appendingPathComponent(fileName))
+                return imageData.isEmpty ? .unreadable : .data(imageData)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                return .missing
+            } catch {
+                let nsError = error as NSError
+                if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) { return .missing }
+                return .unreadable
+            }
         }
     }
 
@@ -684,6 +701,7 @@ class ClipboardManager: ObservableObject {
         }
 
         guard changeCount != lastChangeCount else { return }
+        let previousChangeCount = lastChangeCount
         lastChangeCount = changeCount
 
         // Check privacy markers before reading any content.
@@ -706,13 +724,20 @@ class ClipboardManager: ObservableObject {
             sourceBundleID = currentFrontmostBundleID
         }
 
+        // Read the plain text once, and only trust it if the pasteboard still holds the generation the privacy checks above ran
+        // on. On a change, save nothing and leave lastChangeCount where it was, so the next poll sees the new changeCount and
+        // runs the privacy checks again.
+        guard pasteboard.changeCount == changeCount else { lastChangeCount = previousChangeCount; return }
+        let plainTextOnPasteboard = pasteboard.string(forType: .string)
+        guard pasteboard.changeCount == changeCount else { lastChangeCount = previousChangeCount; return }
+
         // Image or text, after the privacy checks and before any payload is read for saving.
-        if let imageItem = ImageCapture.imageItemToSave(on: pasteboard) {
+        if let imageItem = ImageCapture.imageItemToSave(on: pasteboard, plainText: plainTextOnPasteboard) {
             captureImage(from: imageItem, on: pasteboard, changeCount: changeCount, sourceBundleID: sourceBundleID)
             return
         }
 
-        if let string = pasteboard.string(forType: .string), !string.isEmpty {
+        if let string = plainTextOnPasteboard, !string.isEmpty {
             // Oversized copies (logs, dumps, base64) are skipped, never truncated: a cut-off copy would paste back incomplete.
             if ItemSizeLimit.exceeds(string, limit: maximumItemSizeInBytes) { return }
             let item = ClipboardItem(content: string, timestamp: Date(), sourceBundleID: sourceBundleID)
@@ -757,20 +782,32 @@ class ClipboardManager: ObservableObject {
         PersistenceManager.save(items)
     }
 
-    /// Puts `item` on the pasteboard and promotes it. Returns false when nothing was promoted: an image whose file is gone
-    /// (its row is deleted and the clipboard is left alone), or a pasteboard write that failed after the clipboard was cleared
-    /// (the saved image stays, and the clipboard is left cleared, since nothing can restore it).
+    /// Puts `item` on the pasteboard and promotes it. Returns false when nothing was promoted: an image whose file is confirmed
+    /// gone (its row is deleted and the clipboard is left alone), an image that cannot be read or prepared (the row stays and
+    /// the clipboard is left alone), or a pasteboard write that failed after the clipboard was cleared (the item stays, and the
+    /// clipboard is left cleared, since nothing can restore it).
     func copyItem(_ item: ClipboardItem, on pasteboard: NSPasteboard = .general) -> Bool {
         if let imageFileName = item.imageFileName {
             // Read the PNG and build the pasteboard item before touching the clipboard.
-            guard let pngData = PersistenceManager.readImageData(named: imageFileName) else {
+            let pngData: Data
+            switch PersistenceManager.readImageData(named: imageFileName) {
+            case .data(let readData):
+                pngData = readData
+            case .missing:
                 deleteItem(item)
+                return false
+            case .unreadable:
+                // The file may still be there; keep the row and its files, change nothing.
+                NSLog("ClipboardHistory: could not read image \(item.id)")
                 return false
             }
             let pasteboardItem = NSPasteboardItem()
-            let hasPNG = pasteboardItem.setData(pngData, forType: .png)
+            guard pasteboardItem.setData(pngData, forType: .png) else {
+                NSLog("ClipboardHistory: could not prepare image \(item.id) for the pasteboard")
+                return false
+            }
             pasteboard.clearContents()
-            let wasWritten = hasPNG && pasteboard.writeObjects([pasteboardItem])
+            let wasWritten = pasteboard.writeObjects([pasteboardItem])
             lastChangeCount = pasteboard.changeCount
             guard wasWritten else {
                 NSLog("ClipboardHistory: could not put image \(item.id) on the pasteboard")
@@ -778,8 +815,12 @@ class ClipboardManager: ObservableObject {
             }
         } else {
             pasteboard.clearContents()
-            pasteboard.setString(item.content, forType: .string)
+            let wasWritten = pasteboard.setString(item.content, forType: .string)
             lastChangeCount = pasteboard.changeCount
+            guard wasWritten else {
+                NSLog("ClipboardHistory: could not put text \(item.id) on the pasteboard")
+                return false
+            }
         }
 
         // Move the copied item to the top with a fresh timestamp, keeping its id and source.
