@@ -290,7 +290,7 @@ struct PersistenceManager {
     }
 
     /// Deletes every regular file in images/ that no item in `items` points to (full image or thumbnail).
-    /// Skipped when images/ isn't a real directory; subdirectories, symlinks and hidden files are left alone.
+    /// Skipped when images/ isn't a real directory; subdirectories and symlinks are left alone, hidden files are not.
     /// A plain function, so it runs inside whichever `saveQueue` block calls it.
     private static func removeImageFiles(notReferencedBy items: [ClipboardItem]) {
         let fileManager = FileManager.default
@@ -298,7 +298,7 @@ struct PersistenceManager {
               let fileURLs = try? fileManager.contentsOfDirectory(
                   at: imagesDirectoryURL,
                   includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
-                  options: [.skipsHiddenFiles]) else { return }
+                  options: []) else { return }
         var referencedFileNames = Set<String>()
         for item in items where item.isImage {
             if let imageFileName = item.imageFileName { referencedFileNames.insert(imageFileName) }
