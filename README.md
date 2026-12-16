@@ -8,15 +8,17 @@ An open-source, lightweight clipboard history manager for macOS (Apple Silicon a
 
 - **Clipboard History** - Keeps a history of everything you copy (up to 200 items)
 - **Search** - Quickly find items in history
+- **Images** - Copied images (screenshots, Preview, a browser's Copy Image) are saved too. Each row shows a thumbnail with a caption like "Image · 1200 × 800 · 2.3 MB", and search matches the caption
 - **Source App** - Each item shows the icon of the app it was copied from. Hover over it to see the app's name. Items from an unknown or uninstalled app get a dashed placeholder
 - **Persistent Storage** - History is saved to disk and survives app restarts
 - **Auto-Paste (opt-in)** - Paste the picked item straight into the app you were using. Needs Accessibility access
 - **Launch at Login** - Option to start automatically when you log in
 - **Ignore Apps** - Choose apps (password managers by default) whose copies are never saved
-- **Size Limit** - Copies over 100 KB aren't saved. You can change the limit or turn it off in Settings. Lowering it offers to delete the saved items over the new limit
+- **Size Limit** - Text copies over 100 KB aren't saved. You can change the limit or turn it off in Settings. Lowering it offers to delete the saved items over the new limit
+- **Image Size Limit** - Images over 10 MB aren't saved. It has its own setting, Max Image Size, from 1 MB to 50 MB or No limit. Lowering it offers to delete the saved images over the new limit
 - **Global Shortcut** - Open history from anywhere with ⇧⌘V (Cmd+Shift+V), changeable in Settings
 - **Keyboard Navigation** - Move through the list with ↑ ↓, copy with Return or ⌘1 to ⌘9, delete with ⌘⌫ or ⌘⌦, close with Esc
-- **Settings** - Configurable history limit, max item size, launch at login, keyboard shortcut, ignored apps, clear history
+- **Settings** - Configurable history limit, max text size, max image size, launch at login, keyboard shortcut, ignored apps, clear history
 - **Menu Bar App** - Lives in your menu bar, out of the way
 - **Lightweight & Fast** - Single-file Swift app, minimal resource usage
 - **Privacy First** - All data stored locally, nothing sent anywhere
@@ -72,9 +74,13 @@ With Paste after copying on in Settings, Return and Cmd+1 to Cmd+9 also paste th
 
 ## How It Works
 
-ClipboardHistory monitors your system clipboard every 0.5 seconds. When it detects a new text copy, it saves it to a local JSON file at `~/Library/Application Support/ClipboardHistory/history.json`. The history persists across app restarts and system reboots. Copies over the size limit (100 KB by default, changeable in Settings) are skipped entirely, so every item in the history pastes back exactly as it was copied.
+ClipboardHistory monitors your system clipboard every 0.5 seconds. When it detects a new text copy, it saves it to a local JSON file at `~/Library/Application Support/ClipboardHistory/history.json`. The history persists across app restarts and system reboots. Text copies over the size limit (100 KB by default, changeable in Settings) are skipped entirely, so every item in the history pastes back exactly as it was copied.
 
-Copies marked as passwords by password managers are never saved, and copies from ignored apps are skipped. When an app doesn't say where a copy came from, the source is guessed from the frontmost app, so source-app detection is best-effort. For those copies the icon is a guess too, so a copy made in the background, or right before you switch apps, can show the wrong app. The password marker is the main protection.
+Copied PNG and TIFF images are saved as PNG files in the `images/` folder next to `history.json`. Images over the image size limit (10 MB by default, changeable in Settings) are skipped, not shrunk. Copying the same image again doesn't add a second row. When a copy holds both text and an image, the text is saved. The exception is a browser's Copy Image, where the text is only the image's URL, so the image is saved. Copying a file in Finder still saves its name.
+
+Only one copy of the app runs at a time. A second copy shows a message and quits.
+
+Copies marked as passwords by password managers are never saved, and copies from ignored apps are skipped, images included. When an app doesn't say where a copy came from, the source is guessed from the frontmost app, so source-app detection is best-effort. For those copies the icon is a guess too, so a copy made in the background, or right before you switch apps, can show the wrong app. The password marker is the main protection.
 
 ## Project Structure
 
@@ -99,13 +105,13 @@ ClipboardHistory/
 - All data is stored locally on your Mac
 - No network requests, no analytics, no telemetry
 - Completely open-source for auditing
-- History stored at `~/Library/Application Support/ClipboardHistory/`
+- History stored at `~/Library/Application Support/ClipboardHistory/`, with saved images in its `images/` folder
 - Accessibility access is only requested if you turn on Paste after copying, and is used only to send Cmd+V to the app you were using
 
 ## Roadmap
 
 - [x] Global keyboard shortcut (e.g. `Cmd+Shift+V`) to open history
-- [ ] Image and rich text support
+- [ ] Rich text support
 - [x] Keyboard navigation (arrow keys + Enter to copy)
 - [x] Auto-paste into the previous app (opt-in)
 - [ ] Configurable history expiration
