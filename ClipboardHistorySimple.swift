@@ -1699,6 +1699,7 @@ struct SettingsView: View {
                             .foregroundColor(.secondary)
                     }
                     .labelsHidden()
+                    .accessibilityValue(Text(ItemSizeLimit.label(for: manager.maximumItemSizeInBytes)))
                     .padding(.leading, 28)
 
                     HStack {
@@ -1757,6 +1758,7 @@ struct SettingsView: View {
                             .foregroundColor(.secondary)
                     }
                     .labelsHidden()
+                    .accessibilityValue(Text(ImageSizeLimit.label(for: manager.maximumImageSizeInBytes)))
                     .padding(.leading, 28)
 
                     HStack {
