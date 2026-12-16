@@ -276,13 +276,17 @@ enum ImageCapture {
         expectedChangeCount: Int,
         maximumBytes: Int?
     ) -> ReadResult {
+        // A skip is final only if the pasteboard still holds the generation that was inspected; otherwise the caller must retry.
+        func skippedUnlessPasteboardChanged() -> ReadResult {
+            pasteboard.changeCount == expectedChangeCount ? .skipped : .pasteboardChanged
+        }
         if imageItem.types.contains(.png) {
             guard pasteboard.changeCount == expectedChangeCount else { return .pasteboardChanged }
             let pngData = imageItem.data(forType: .png)
             guard pasteboard.changeCount == expectedChangeCount else { return .pasteboardChanged }
             if let pngData, !pngData.isEmpty {
                 // The cap is checked on the raw bytes, before any hashing or thumbnailing.
-                if ImageSizeLimit.exceeds(byteCount: pngData.count, limit: maximumBytes) { return .skipped }
+                if ImageSizeLimit.exceeds(byteCount: pngData.count, limit: maximumBytes) { return skippedUnlessPasteboardChanged() }
                 if let capturedImage = makeCapturedImage(pngData: pngData) { return .captured(capturedImage) }
             }
         }
@@ -296,7 +300,7 @@ enum ImageCapture {
                 if let capturedImage = makeCapturedImage(pngData: convertedPNGData) { return .captured(capturedImage) }
             }
         }
-        return .skipped
+        return skippedUnlessPasteboardChanged()
     }
 
     /// Converts the representation with the most pixels (a multi-rep TIFF holds several sizes).
@@ -718,21 +722,31 @@ class ClipboardManager: ObservableObject {
 
         // Check privacy markers before reading any content.
         let pasteboardTypes = pasteboard.types ?? []
-        guard !pasteboardTypes.contains(where: { Privacy.secretMarkerPasteboardTypes.contains($0) }) else { return }
+        guard !pasteboardTypes.contains(where: { Privacy.secretMarkerPasteboardTypes.contains($0) }) else {
+            // A rejection is final only for the generation that was inspected; a newer copy must be judged on the next poll.
+            if pasteboard.changeCount != changeCount { retryNextPollBecausePasteboardChanged() }
+            return
+        }
 
         let sourceBundleID: String?
         if pasteboardTypes.contains(Privacy.sourceAppPasteboardType) {
             // The declared source is authoritative; an empty value means unknown (never the frontmost app).
             let declaredSource = pasteboard.string(forType: Privacy.sourceAppPasteboardType) ?? ""
             sourceBundleID = declaredSource.isEmpty ? nil : declaredSource
-            if let sourceBundleID, ignoredAppBundleIDs.contains(sourceBundleID) { return }
+            if let sourceBundleID, ignoredAppBundleIDs.contains(sourceBundleID) {
+                if pasteboard.changeCount != changeCount { retryNextPollBecausePasteboardChanged() }
+                return
+            }
         } else {
             // Best-effort fallback: the copy may have come from any app that was frontmost
             // or activated since the last poll.
             var candidateBundleIDs = bundleIDsActivatedSinceLastPoll
             if let previous = frontmostBundleIDAtLastPoll { candidateBundleIDs.insert(previous) }
             if let current = currentFrontmostBundleID { candidateBundleIDs.insert(current) }
-            if !candidateBundleIDs.isDisjoint(with: ignoredAppBundleIDs) { return }
+            if !candidateBundleIDs.isDisjoint(with: ignoredAppBundleIDs) {
+                if pasteboard.changeCount != changeCount { retryNextPollBecausePasteboardChanged() }
+                return
+            }
             sourceBundleID = currentFrontmostBundleID
         }
 
