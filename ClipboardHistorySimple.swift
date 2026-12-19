@@ -2108,12 +2108,18 @@ struct HistoryView: View {
                     .font(.title2)
                 Spacer()
 
-                Button(action: { showingSettings = true }) {
+                Button(action: {
+                    // ⌘, still fires with About open or while the history is closing, and Settings
+                    // would then pop up once About closes or the next time the history opens.
+                    let isPopoverClosing = (NSApp.delegate as? AppDelegate)?.isPopoverClosing ?? false
+                    if !showingAbout && !isPopoverClosing { showingSettings = true }
+                }) {
                     Image(systemName: "gearshape")
                         .font(.title2)
                 }
                 .buttonStyle(.plain)
-                .help("Settings")
+                .keyboardShortcut(",", modifiers: .command)
+                .help("Settings (⌘,)")
 
                 Button(action: { showingAbout = true }) {
                     Image(systemName: "questionmark.circle")
@@ -2508,7 +2514,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var keyCodeWithSwallowedRepeats: UInt16?
     /// True between popoverWillClose and popoverDidClose. A click on the menu bar icon starts the
     /// `.transient` close on mouse-down, and the button action only runs on mouse-up, mid-animation.
-    private var isPopoverClosing = false
+    private(set) var isPopoverClosing = false
     private var previousFrontmostApp: NSRunningApplication?
 
     /// Remembers the app in front before the history takes focus; nil when that is this app or none.

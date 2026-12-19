@@ -17,7 +17,7 @@ An open-source, lightweight clipboard history manager for macOS (Apple Silicon a
 - **Size Limit** - Text copies over 100 KB aren't saved. You can change the limit or turn it off in Settings. Lowering it offers to delete the saved items over the new limit
 - **Image Size Limit** - Images over 10 MB aren't saved. It has its own setting, Max Image Size, from 1 MB to 50 MB or No limit. Lowering it offers to delete the saved images over the new limit
 - **Global Shortcut** - Open history from anywhere with ⇧⌘V (Cmd+Shift+V), changeable in Settings
-- **Keyboard Navigation** - Move through the list with ↑ ↓, copy with Return or ⌘1 to ⌘9, delete with ⌘⌫ or ⌘⌦, close with Esc
+- **Keyboard Navigation** - Move through the list with ↑ ↓, copy with Return or ⌘1 to ⌘9, delete with ⌘⌫ or ⌘⌦, open Settings with `⌘,`, close with Esc
 - **Settings** - Configurable history limit, max text size, max image size, launch at login, keyboard shortcut, ignored apps, clear history
 - **Menu Bar App** - Lives in your menu bar, out of the way
 - **Lightweight & Fast** - Single-file Swift app, minimal resource usage
@@ -56,7 +56,7 @@ If you use Paste after copying, macOS ties its Accessibility permission to the e
 3. **Paste** - Click "Copy" on any item, or the item itself, to put it back on your clipboard. It moves to the top of the list. With Paste after copying on in Settings, picking an item also pastes it
 4. **Search** - Type in the search box to filter items
 5. **Delete** - Click the trash icon to remove individual items
-6. **Settings** - Click the gear icon to configure preferences
+6. **Settings** - Click the gear icon, or press `Cmd+,` while the history is open, to configure preferences
 
 You can also press Cmd+Shift+V in any app to open or close the history. While ClipboardHistory is running, this replaces "Paste and Match Style" in other apps. If you use that, pick another shortcut in Settings.
 
@@ -68,6 +68,7 @@ The search box has focus when the history opens, so you can type to filter right
 - **Return** - Copy the highlighted item and close the history. Then paste with Cmd+V.
 - **Cmd+1 to Cmd+9** - Copy the item with that number (shown on the first nine rows).
 - **Cmd+Delete or Cmd+Forward Delete** - Delete the highlighted item. Forward Delete is fn+Delete on a laptop keyboard. This only works after you move into the list with ↑ or ↓. When the list doesn't have keyboard focus, Cmd+Delete deletes back to the start of the line in the search field.
+- **`Cmd+,`** - Open Settings.
 - **Esc** - Close the history.
 
 With Paste after copying on in Settings, Return and Cmd+1 to Cmd+9 also paste the item into the app you were using.
