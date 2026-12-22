@@ -100,10 +100,13 @@ struct ClipboardItem: Identifiable, Codable {
     }
 
     var displayText: String {
-        imageCaption ?? String(content.prefix(100))
+        // Leading blank lines would leave the row looking empty. Cut first, so a huge item isn't trimmed whole.
+        imageCaption ?? String(content.prefix(1000).trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
     }
 
     var timeAgo: String {
+        // The formatter says "in 0 sec" for an item that was just copied.
+        if Date().timeIntervalSince(timestamp) < 5 { return "now" }
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .abbreviated
         return formatter.localizedString(for: timestamp, relativeTo: Date())
@@ -2100,57 +2103,8 @@ struct HistoryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
-            HStack {
-                Image(systemName: "doc.on.clipboard")
-                    .font(.title2)
-                Text("Clipboard History")
-                    .font(.title2)
-                Spacer()
-
-                Button(action: {
-                    // ⌘, still fires with About open or while the history is closing, and Settings
-                    // would then pop up once About closes or the next time the history opens.
-                    let isPopoverClosing = (NSApp.delegate as? AppDelegate)?.isPopoverClosing ?? false
-                    if !showingAbout && !isPopoverClosing { showingSettings = true }
-                }) {
-                    Image(systemName: "gearshape")
-                        .font(.title2)
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(",", modifiers: .command)
-                .help("Settings (⌘,)")
-
-                Button(action: { showingAbout = true }) {
-                    Image(systemName: "questionmark.circle")
-                        .font(.title2)
-                }
-                .buttonStyle(.plain)
-                .help("About")
-
-                Button(action: {
-                    NSApplication.shared.terminate(nil)
-                }) {
-                    Image(systemName: "power.circle")
-                        .font(.title2)
-                        .foregroundColor(.red)
-                }
-                .buttonStyle(.plain)
-                .help("Quit ClipboardHistory")
-            }
-            .padding()
-
-            // Search
-            HStack {
-                TextField("Search...", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($isSearchFocused)
-                Spacer()
-                Text("\(manager.items.count) items")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-            .padding(.horizontal)
+            searchBar
+            Divider()
 
             // List
             ScrollViewReader { proxy in
@@ -2161,9 +2115,10 @@ struct HistoryView: View {
                             historyRow(for: item, at: index)
                         }
                     }
-                    .padding()
+                    .padding(8)
                     .id(listTopScrollID)
                 }
+                .overlay { if filteredItems.isEmpty { emptyState } }
                 .onReceive(NotificationCenter.default.publisher(for: .clipboardHistoryKeyCommand)) { notification in
                     guard let command = notification.object as? HistoryKeyCommand else { return }
                     switch command {
@@ -2192,6 +2147,9 @@ struct HistoryView: View {
                     clearHighlight(proxy: proxy)
                 }
             }
+
+            Divider()
+            footer
         }
         .frame(width: 400, height: 550)
         .sheet(isPresented: $showingAbout) {
@@ -2215,12 +2173,102 @@ struct HistoryView: View {
         .onChange(of: showingAbout) { _ in navigationState.isListFocused = false }
     }
 
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundColor(.secondary)
+                .accessibilityHidden(true)
+            TextField("Search clipboard history", text: $searchText)
+                .textFieldStyle(.plain)
+                .focused($isSearchFocused)
+            if !searchText.isEmpty {
+                Button(action: {
+                    searchText = ""
+                    isSearchFocused = true
+                }) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Clear search")
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .font(.title3)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: searchText.isEmpty ? "doc.on.clipboard" : "magnifyingglass")
+                .font(.largeTitle)
+                .foregroundColor(.secondary)
+                .accessibilityHidden(true)
+            Text(searchText.isEmpty ? "Nothing copied yet" : "No results")
+                .font(.headline)
+            Text(searchText.isEmpty ? "Text and images you copy will show up here." : "Try a different search.")
+                .font(.callout)
+                .foregroundColor(.secondary)
+        }
+    }
+
+    private var itemCountText: String {
+        let totalCount = manager.items.count
+        if !searchText.isEmpty { return "\(filteredItems.count) of \(totalCount)" }
+        return totalCount == 1 ? "1 item" : "\(totalCount) items"
+    }
+
+    private var footer: some View {
+        HStack(spacing: 12) {
+            Text(itemCountText)
+            Spacer()
+            if highlightedIndex != nil {
+                Text(manager.isAutoPasteEnabled ? "↩ Paste" : "↩ Copy")
+                // ⌘⌫ belongs to the search field until the arrow keys move into the list.
+                if navigationState.isListFocused { Text("⌘⌫ Delete") }
+            }
+
+            Button(action: {
+                // ⌘, still fires with About open or while the history is closing, and Settings
+                // would then pop up once About closes or the next time the history opens.
+                let isPopoverClosing = (NSApp.delegate as? AppDelegate)?.isPopoverClosing ?? false
+                if !showingAbout && !isPopoverClosing { showingSettings = true }
+            }) {
+                Image(systemName: "gearshape")
+                    .font(.body)
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(",", modifiers: .command)
+            .help("Settings (⌘,)")
+            .accessibilityLabel("Settings")
+
+            Menu {
+                Button("About Clipboard History") { showingAbout = true }
+                Divider()
+                Button("Quit Clipboard History") { NSApplication.shared.terminate(nil) }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.body)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("More")
+            .accessibilityLabel("More")
+        }
+        .font(.caption)
+        .foregroundColor(.secondary)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
     private var highlightedIndex: Int? {
         guard let highlightedItemID else { return nil }
         return filteredItems.firstIndex { $0.id == highlightedItemID }
     }
 
-    /// The one copy path: Copy button, row click, Return and ⌘1–⌘9. The copy also pastes when auto-paste is on.
+    /// The one copy path: row click, Return and ⌘1–⌘9. The copy also pastes when auto-paste is on.
     private func copyAndClose(_ item: ClipboardItem) {
         // A failed copy keeps the popover open and pastes nothing.
         guard manager.copyItem(item) else { return }
@@ -2269,78 +2317,83 @@ struct HistoryView: View {
     @ViewBuilder
     private func historyRow(for item: ClipboardItem, at index: Int) -> some View {
         let isHighlighted = item.id == highlightedItemID
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 4) {
-                    sourceAppIcon(for: item)
-                    Text(item.timeAgo)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    if index < 9 {
-                        Text("⌘\(index + 1)")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
+        HStack(spacing: 10) {
+            sourceAppIcon(for: item)
+
+            VStack(alignment: .leading, spacing: 3) {
                 if item.isImage {
-                    imageThumbnailAndCaption(for: item)
+                    imageThumbnail(for: item)
                 } else {
                     Text(item.displayText)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            }
-            .padding(.vertical, 8)
-            .padding(.leading, 8)
-            .padding(.trailing, 8)
-            .contentShape(Rectangle())
-            .onTapGesture { copyAndClose(item) }
-
-            Button(action: { manager.deleteItem(item) }) {
-                Image(systemName: "trash")
+                Text(details(for: item))
                     .font(.caption)
                     .foregroundColor(.secondary)
+                    .lineLimit(1)
             }
-            .buttonStyle(.plain)
-            .help("Delete")
-            .padding(.trailing, 8)
 
-            Button("Copy") {
-                copyAndClose(item)
+            // The shortcut and the trash share one slot, so text doesn't reflow as the highlight moves.
+            ZStack(alignment: .trailing) {
+                if index < 9 {
+                    Text("⌘\(index + 1)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .opacity(isHighlighted ? 0 : 1)
+                }
+                Button(action: { manager.deleteItem(item) }) {
+                    Image(systemName: "trash")
+                        .foregroundColor(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Delete")
+                .opacity(isHighlighted ? 1 : 0)
+                .accessibilityHidden(true) // VoiceOver gets the row's Delete action instead.
             }
-            .buttonStyle(.bordered)
+            .frame(width: 28, alignment: .trailing)
         }
-        .padding(.trailing, 8)
-        .background(isHighlighted
-            ? Color.accentColor.opacity(navigationState.isListFocused ? 0.35 : 0.15)
-            : Color(NSColor.controlBackgroundColor))
-        .cornerRadius(4)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(rowBackground(isHighlighted: isHighlighted))
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { copyAndClose(item) }
         .onHover { inside in
             guard inside, NSEvent.mouseLocation != mouseLocationAtLastProgrammaticHighlight else { return }
             highlightedItemID = item.id
         }
         .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(isHighlighted ? .isSelected : [])
+        .accessibilityAddTraits(isHighlighted ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { copyAndClose(item) }
+        .accessibilityAction(named: "Delete") { manager.deleteItem(item) }
     }
 
-    /// The thumbnail (at most 120 × 60 pt, aspect fit) with the caption beside it, read by VoiceOver as one element.
-    /// The label sits here and not on the row, so the row still reads the source app, the time and the buttons.
+    private func rowBackground(isHighlighted: Bool) -> Color {
+        guard isHighlighted else { return .clear }
+        return navigationState.isListFocused ? Color.accentColor.opacity(0.3) : Color.primary.opacity(0.08)
+    }
+
+    /// "Safari · 3 min ago", plus the image caption for images. The app is left out when it's unknown.
     @MainActor
-    @ViewBuilder
-    private func imageThumbnailAndCaption(for item: ClipboardItem) -> some View {
-        HStack(spacing: 8) {
-            ImageThumbnailView(itemID: item.id)
-                .frame(maxWidth: 120, maxHeight: 60, alignment: .leading)
-            Text(item.imageCaption ?? "")
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .lineLimit(2)
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(item.imageAccessibilityLabel ?? "Image")
+    private func details(for item: ClipboardItem) -> String {
+        let sourceAppName = item.sourceBundleID.flatMap { SourceApp.info(forBundleID: $0)?.name }
+        return [sourceAppName, item.timeAgo, item.imageCaption].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// The thumbnail (at most 120 × 60 pt, aspect fit). The label sits here and not on the row, so VoiceOver
+    /// still reads the source app and the time.
+    @MainActor
+    private func imageThumbnail(for item: ClipboardItem) -> some View {
+        ImageThumbnailView(itemID: item.id)
+            .frame(maxWidth: 120, maxHeight: 60, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(item.imageAccessibilityLabel ?? "Image")
     }
 
     /// Icon of the app the item was copied from, or a dashed placeholder when it's unknown or not installed.
@@ -2352,7 +2405,7 @@ struct HistoryView: View {
            let sourceApp = SourceApp.info(forBundleID: knownBundleID) {
             Image(nsImage: sourceApp.icon)
                 .resizable()
-                .frame(width: 14, height: 14)
+                .frame(width: 28, height: 28)
                 .help(sourceApp.name)
                 .accessibilityLabel("Copied from \(sourceApp.name)")
         } else {
@@ -2361,9 +2414,9 @@ struct HistoryView: View {
                 ? "Copied from an unknown app"
                 : "Copied from an app that isn't installed"
             Image(systemName: "app.dashed")
-                .font(.system(size: 11))
+                .font(.system(size: 20))
                 .foregroundColor(.secondary)
-                .frame(width: 14, height: 14)
+                .frame(width: 28, height: 28)
                 .help(placeholderTooltip)
                 .accessibilityLabel(placeholderAccessibilityLabel)
         }

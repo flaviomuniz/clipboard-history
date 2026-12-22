@@ -53,10 +53,10 @@ If you use Paste after copying, macOS ties its Accessibility permission to the e
 
 1. **Copy** - Use Cmd+C normally to copy any content
 2. **Open History** - Click the clipboard icon in the menu bar
-3. **Paste** - Click "Copy" on any item, or the item itself, to put it back on your clipboard. It moves to the top of the list. With Paste after copying on in Settings, picking an item also pastes it
+3. **Paste** - Click any item to put it back on your clipboard. It moves to the top of the list. With Paste after copying on in Settings, picking an item also pastes it
 4. **Search** - Type in the search box to filter items
-5. **Delete** - Click the trash icon to remove individual items
-6. **Settings** - Click the gear icon, or press `Cmd+,` while the history is open, to configure preferences
+5. **Delete** - Point at an item and click its trash icon to remove it
+6. **Settings** - Click the gear icon at the bottom, or press `Cmd+,` while the history is open, to configure preferences
 
 You can also press Cmd+Shift+V in any app to open or close the history. While ClipboardHistory is running, this replaces "Paste and Match Style" in other apps. If you use that, pick another shortcut in Settings.
 
