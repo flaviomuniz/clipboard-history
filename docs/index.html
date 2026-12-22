@@ -147,6 +147,7 @@
             display: grid;
             grid-template-columns: repeat(3, 1fr);
             gap: 24px;
+            align-items: start;
         }
 
         .screenshot-card {
@@ -325,7 +326,17 @@
                 <div class="feature-card">
                     <div class="icon">🔍</div>
                     <h3>Quick Search</h3>
-                    <p>Instantly filter your clipboard history with a built-in search bar.</p>
+                    <p>The search box is ready when the history opens. Just start typing to filter.</p>
+                </div>
+                <div class="feature-card">
+                    <div class="icon">🖼️</div>
+                    <h3>Images Too</h3>
+                    <p>Copied images and screenshots are saved with a thumbnail, dimensions and size.</p>
+                </div>
+                <div class="feature-card">
+                    <div class="icon">🏷️</div>
+                    <h3>Source App</h3>
+                    <p>Each item shows the icon and name of the app it was copied from.</p>
                 </div>
                 <div class="feature-card">
                     <div class="icon">💾</div>
@@ -345,12 +356,22 @@
                 <div class="feature-card">
                     <div class="icon">↕️</div>
                     <h3>Keyboard Navigation</h3>
-                    <p>Move through the list with the arrow keys and copy with Return or Cmd+1 to Cmd+9. Esc closes it.</p>
+                    <p>Move through the list with the arrow keys, copy with Return or Cmd+1 to Cmd+9, and delete with Cmd+Delete. Esc closes it.</p>
+                </div>
+                <div class="feature-card">
+                    <div class="icon">✨</div>
+                    <h3>Paste After Copying</h3>
+                    <p>Optionally paste the picked item straight into the app you were using. Needs Accessibility access.</p>
                 </div>
                 <div class="feature-card">
                     <div class="icon">⚡</div>
                     <h3>Lightweight & Fast</h3>
                     <p>Single-file Swift app with minimal resource usage. Lives in your menu bar.</p>
+                </div>
+                <div class="feature-card">
+                    <div class="icon">🙈</div>
+                    <h3>Ignored Apps</h3>
+                    <p>Copies from the apps you choose are never saved. Common password managers are on the list by default.</p>
                 </div>
                 <div class="feature-card">
                     <div class="icon">🔒</div>
